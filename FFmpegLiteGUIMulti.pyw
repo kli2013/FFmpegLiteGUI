@@ -5288,6 +5288,42 @@ def _ppm_dimensions_from_bytes(data):
         return None, None
 
 
+def _ppm_meta_from_bytes(data):
+    """P6 → (宽, 高, 像素数据偏移, maxval)；头部不合法返回 (0, 0, 0, 0)。
+
+    给「在已缓存的原帧 PPM 上直接取色」用：既要尺寸做坐标映射，也要 off/maxval
+    区分 8bit / 16bit（_colorfix_sample_ppm / _colorfix_gain 都要）。
+    """
+    try:
+        n = len(data)
+        if n < 3 or data[:2] != b"P6":
+            return 0, 0, 0, 0
+        i, toks = 2, []
+        while len(toks) < 3 and i < n:
+            while i < n and data[i:i + 1] in (b" ", b"\t", b"\n", b"\r"):
+                i += 1
+            if i >= n:
+                break
+            if data[i:i + 1] == b"#":
+                while i < n and data[i:i + 1] != b"\n":
+                    i += 1
+                continue
+            start = i
+            while i < n and data[i:i + 1].isdigit():
+                i += 1
+            if i > start:
+                toks.append(int(data[start:i]))
+            else:
+                i += 1
+        if len(toks) < 3 or toks[0] <= 0 or toks[1] <= 0 or toks[2] <= 0:
+            return 0, 0, 0, 0
+        if i < n and data[i:i + 1] in (b" ", b"\t", b"\n", b"\r"):
+            i += 1                      # maxval 后的那一个空白字节
+        return toks[0], toks[1], i, toks[2]
+    except Exception:
+        return 0, 0, 0, 0
+
+
 def _png_dimensions_from_bytes(data):
     """从 PNG 的 IHDR 直接读宽高（非 PNG 返回 (None, None)）。
 
@@ -11174,7 +11210,9 @@ def _mask_shape_movie_path(path):
             if not os.path.exists(target):
                 os.link(path, target)
             _PREVIEW_LINKS[str(path)] = target
-            p = target
+            # os.path.join 在 Windows 下又把目录与文件名之间塞回反斜杠，
+            # 这里进 filtergraph 的 p 必须归一成正斜杠，否则 movie= 读到 \f 转义而打不开文件。
+            p = target.replace("\\", "/")
         except OSError:
             return None
     return p.replace(":", "\\\\:")
@@ -14159,6 +14197,8 @@ def _ppm_parse_header(data):
 
 
 # 频谱纵轴 Nyquist 标注用的 5x7 数字字形（零依赖，禁 PIL）。
+# 🔴 2026-11-24：stop 改成频谱窗下拉可选后，本函数只负责「画左上角那个数值」，
+#    不再承担任何 ffmpeg 命令拼串职责；数值仍取 ffprobe 的 sample_rate/2，与下拉无关。
 # 坐标口径来自 mcopy 移植说明 §4：PPM 原始像素、黑底白字；锚点见 _ppm_overlay_nyquist 内。
 _SPEC_DIGITS = {
     "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
@@ -14173,6 +14213,31 @@ _SPEC_DIGITS = {
     "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
 }
 
+
+# 频谱窗「频率轴」下拉（2026-11-23，mcopy 移植说明 §1.3）：顺序即 fscale=lin/log。
+# 🔴 `fscale` 是**编码进图的频率→像素映射**，切换必须重跑 ffmpeg，不能本地重排已解码像素。
+_SPECTRUM_FSCALE_LABELS = ("线性 lin", "对数 log")
+_SPECTRUM_FSCALE_DEFAULT = 0          # 0 = lin（2026-11-24 改：log 顶标签易误判假 320k）
+
+# 频谱窗「频段范围」下拉（2026-11-24）：0=不拼 stop（showspectrumpic 默认频段），
+# 1=拼 stop=<sample_rate/2>（到 Nyquist，legend 标签跟着顶上去）。
+# 🔴 实测 10 分钟 48k AAC：不拼 stop 1.45s / 拼 stop=24000 7.3s（约 5 倍），
+#    且 stop 让 legend 多出一大截高频标签，反而看不准假 320k 的切频点 ⇒ 默认不拼。
+_SPECTRUM_STOP_LABELS = ("无 stop", "有 stop")
+_SPECTRUM_STOP_DEFAULT = 0
+_SPECTRUM_STOP_TIP = (
+    "stop 是 showspectrumpic 描绘的频率上限。\n"
+    "无 stop（默认）：用 FFmpeg 原生频段，长音频生成快很多（10 分钟素材实测 1.45s），"
+    "legend 标签少，假 320k 的切频点更容易辨认。\n"
+    "有 stop（到 Nyquist）：把上限补到采样率一半（48k→24000），22.9k 之类的高频才画得出来；"
+    "但同素材实测要 7.3s（约 5 倍），legend 也会多出一大截高频标签。\n"
+    "左上角那个白色数字始终是 Nyquist，与这里选什么无关；切换后要点「重新获取」才生效。")
+
+# 频谱窗「时间范围」下拉（2026-11-24）：0=完整时间（默认，零回归），
+# 1=按来源的 trim_start/trim_end 前置 -ss/-t。实测同素材截取 60s 只需 0.21s。
+# 没有截取设置的来源即使选 1 也回落完整时间（在状态栏说明，不瞎造切点）。
+_SPECTRUM_RANGE_LABELS = ("完整时间", "截取时间")
+_SPECTRUM_RANGE_DEFAULT = 0
 
 def _spectrum_sample_rate(info):
     """从 ffprobe 的流信息取首个音频流 sample_rate；读不到返回 0。"""
@@ -14189,8 +14254,10 @@ def _spectrum_sample_rate(info):
 def _ppm_overlay_nyquist(data, label):
     """在内存 PPM(P6) 的原图像素上叠 Nyquist 白字标注，返回新 PPM bytes。
 
-    showspectrumpic 的 fscale=log 刻度最高标签恒为 stop×0.796（48k → 19093.98），
-    没有任何参数能改刻度；数据用 stop=Nyquist 补到完整频段后，只能在显示层叠字说明。
+    🔴 2026-11-24 职责收敛：stop 已改为频谱窗下拉可选，本函数**只画左上角那个数值**
+       （ffprobe 得到的 sample_rate/2），不参与命令拼串；选没选 stop 都画同一个值。
+    showspectrumpic 的刻度最高标签恒为 stop×0.796（48k → 19093.98），没有参数能改刻度；
+    所以仍在显示层叠字说明真实 Nyquist。
     坐标基准来自移植说明 §4（PPM 原始像素、5x7 字形按 `_k` 倍数缩放）；实际右缘锚与顶缘
     见下方 `_x0, _y0`（已按真机微调），不写 Hz（字串太长会贴到时间轴起点 0）、
     黑底不透明 + 白字。
@@ -14768,6 +14835,29 @@ def style_choices():
     return [_("无")] + [style_display_name(t) for t in STYLE_ORDER]
 
 
+# 不支持 timeline 的滤镜（2026-11-29 实测 n9.0.2）：挂 enable 直接初始化失败，
+# 报 `Timeline ('enable' option) not supported with filter 'xxx'`，不是「挂上被忽略」。
+# 三个恰好都是「进出线性光 / 换像素格式」的转换，天生要常开。
+_ENH_NO_TIMELINE = ("format", "zscale", "setparams")
+
+
+def _enh_with_enable(enable_expr, filt):
+    """给**单个**增强滤镜挂时间段 enable；`_ENH_NO_TIMELINE` 里的原样返回。
+
+    🔴 2026-11-29 收口一个既有隐患：以前只有 `_look_with_enable` 跳过 format，
+    而 `_enh_slice`（整段增强统一挂 enable）是**逐字挂**的 —— 于是
+    「HDR 色调映射 + 启用增强时间段」会把 enable 挂到 `zscale=t=linear` 和
+    `format=gbrpf32le` 上 ⇒ 整条链起不来。本函数把跳过规则收敛到一处，
+    `_look_with_enable` 与 colorfix 链都走它。
+    """
+    if not enable_expr or not filt:
+        return filt
+    _name = filt.split("=", 1)[0].strip()
+    if _name in _ENH_NO_TIMELINE:
+        return filt
+    return filt + _region_enable_suffix(enable_expr, filt)
+
+
 def _look_with_enable(chain, enable_expr):
     """给风格 look 链逐个子滤镜挂同一份时间段 enable 表达式（接入 enh_seg，2026-10-03）。
 
@@ -14799,9 +14889,7 @@ def _look_with_enable(chain, enable_expr):
             continue
         if _p.split('=', 1)[0].strip() == "format":
             _has_fmt = True
-            out.append(_p)
-            continue
-        out.append(_p + _region_enable_suffix(enable_expr, _p))
+        out.append(_enh_with_enable(enable_expr, _p))
     if _has_fmt:
         out.append("format=yuv420p")
     return ','.join(out)
@@ -14835,6 +14923,342 @@ def _preserve_colorbalance_lightness(chain):
             _p = _p + ":pl=1"
         _out.append(_p)
     return ",".join(_out)
+
+
+# ======================================================================
+# 颜色纠正（colorfix）—— 把画面「调回中性」，与风格预设(look)正交
+# ======================================================================
+# 用户 2026-11-29 定案：拆成两条链，顺序也是「先纠正、后风格」。
+#   · 风格预设(look)：把画面**调成**某种影调（暖阳/冷蓝/褪色…，主动染色）
+#   · 颜色纠正(colorfix)：把画面**调回**中性（灰世界/自动色阶/吸管/PS 曲线）
+# 反过来「先染色再纠偏」的话，纠正会把刚叠上去的风格一起洗掉。
+# 集成路径与 look 完全同源：字段进 enhance_settings、链在 build_video_filter_chain
+# 里 append、强度向恒等缩放 ⇒ per-track 存盘 / 时间段 enable / 实时预览 /
+# base↔multi 搬运 全部白拿，不新开机制。
+#
+# 🔴 五条实测硬约束（n9.0.2，数据见 research/colorfix/README.md）：
+#   1) `grayworld` 输出 **16-bit**（PPM 头 65535）⇒ 链里必须紧接 `format=yuv420p`，
+#      否则后面每个滤镜都在 16bit 上跑（慢，且编码器可能不认）。
+#   2) 源没有 color_primaries/transfer 标记时 `zscale=transfer=linear` 直接报
+#      `code 3074: no path between colorspaces` —— 手机/录屏/剪辑导出极常见。
+#      修法：前面补 `setparams=` 打标记（只改元数据、不改像素），用户给的命令一字不改。
+#   3) 亮度：灰世界几乎不动（YAVG 107.08→107.14），线性版 +4%（→111.28），
+#      normalize +9%（→116.63）。故 colorfix_lift **默认 0**，只当手动微调用。
+#      （早前一版曾按「线性会暗 20%」设默认 +0.06，那是 `colorspace` 失真的假数据，
+#        见第 5 条；已作废，不要再照着补亮度。）
+#   4) `normalize` 把帧间闪烁放大约 1.8 倍（sd 0.48→0.86）；更要命的是**低对比/纯色帧**
+#      会过冲：单色画面实测被拉成全黑 (0,0,0)，independence=0 时变成 (255,121,0)。
+#      ⇒ 平滑必须暴露、默认 1，UI 必须写明「纯色/雾天/黑场慎用」。
+#   5) ⚠️ **不能用 `colorspace` 滤镜替代 zscale 做线性化**：实测往返不可逆
+#      （亮度 107.9→90.1、色偏 +25.3→+50.2，直接翻倍），会把「纠正」做成「更偏」。
+#      zscale 往返只漂 +3% 亮度、色偏 +3，可接受。
+COLORFIX_MODES = {
+    "grayworld": ("灰世界白平衡",
+                  "全自动：假设画面平均反射率为灰，按 LAB 空间把三通道拉平。\n"
+                  "适合整片偏黄/偏蓝（室内灯、白平衡没对准）。"),
+    "linear_gw": ("线性灰世界",
+                  "同灰世界，但在线性光空间统计（物理上更正确、纠正更准）。\n"
+                  "亮度基本不变（实测 +4%），需要的话用「亮度补偿」微调。"),
+    "normalize": ("自动色阶",
+                  "逐帧把最暗拉到黑、最亮拉到白（blackpt/whitept 就是默认值，\n"
+                  "所以两条 normalize 命令完全等价）。\n"
+                  "⚠ 会放大帧间闪烁；纯色/雾天/黑白场这类低对比帧会过冲（实测单色\n"
+                  "画面直接被拉成全黑）—— 这类素材请用灰世界，别用自动色阶。"),
+    "linear_gw_norm": ("线性灰世界+色阶",
+                       "先中和色偏，再做自动色阶。适合偏色 + 欠曝同时存在。"),
+    "strong": ("一键增强配方",
+               "色阶 + 对比 + 饱和 + 三段色彩平衡 + S 曲线 + 锐化。\n"
+               "这是**风格化**配方（实测色偏 +25→+41），不是纯纠正。"),
+}
+COLORFIX_ORDER = ("grayworld", "linear_gw", "normalize", "linear_gw_norm", "strong")
+# 吃 normalize 的 smoothing / independence 的模式
+COLORFIX_USES_NORMALIZE = ("normalize", "linear_gw_norm", "strong")
+# 走线性光（zscale + 源标记）的模式
+COLORFIX_USES_LINEAR = ("linear_gw", "linear_gw_norm")
+
+# 一键增强配方的尾部（用户 2026-11-29 原式；unsharp 的 a 走 UI 参数，其余固定）
+_COLORFIX_STRONG_TAIL = ("eq=contrast=1.15:saturation=1.1:brightness=-0.02,"
+                         "colorbalance=rs=0.12:gs=-0.04:bs=-0.15:rm=0.08:gm=-0.02:bm=-0.08:"
+                         "rh=0.08:gh=-0.03:bh=-0.12,"
+                         "curves=all='0/0.02 0.5/0.5 1/0.98',"
+                         "unsharp=5:5:{u:.2f}")
+
+
+def colorfix_display_name(token):
+    """token → 显示名（base 恒等返回中文；multi 同名函数要包 `_()`）。"""
+    return _(COLORFIX_MODES.get(token, ("无", ""))[0])
+
+
+def colorfix_choices():
+    return [_("无")] + [colorfix_display_name(t) for t in COLORFIX_ORDER]
+
+
+def colorfix_display_to_token(display):
+    """显示名 → token；认不出来返回空串（＝不启用）。与 `_style_display_to_token` 同构。"""
+    _d = display or ""
+    if not _d or _d == _("无"):
+        return ""
+    for _t in COLORFIX_ORDER:
+        if colorfix_display_name(_t) == _d:
+            return _t
+    return ""
+
+
+# 子窗「取消」要整体回滚的键（颜色纠正的全部字段）
+COLORFIX_KEYS = ("colorfix_mode", "colorfix_strength", "colorfix_smoothing",
+                 "colorfix_independence", "colorfix_lift", "colorfix_unsharp",
+                 "colorfix_wb_r", "colorfix_wb_g", "colorfix_wb_b",
+                 "colorfix_wb_hex", "colorfix_acv",
+                 "colorfix_src_primaries", "colorfix_src_transfer", "colorfix_src_matrix")
+
+
+def _colorfix_sample_ppm(ppm, off, w, h, x, y, bpp=1):
+    """在 PPM 像素缓冲里取 (x,y) 周围 5×5 的**中位数** RGB；越界返回 None。
+
+    为什么中位数而不是平均：取色点常落在纹理边缘或噪点上，平均值会被个别极值拉偏，
+    中位数只取「多数派」。5×5 是经验值（1080p 缩放图上约 ±3 像素，够稳又不糊）。
+    """
+    if not ppm or w <= 0 or h <= 0:
+        return None
+    if x < 0 or y < 0 or x >= w or y >= h:
+        return None
+    _rs, _gs, _bs = [], [], []
+    _step = 3 * bpp
+    for _dy in range(-2, 3):
+        _yy = min(max(y + _dy, 0), h - 1)
+        for _dx in range(-2, 3):
+            _xx = min(max(x + _dx, 0), w - 1)
+            _i = off + (_yy * w + _xx) * _step
+            if _i + _step > len(ppm):
+                continue
+            if bpp == 2:
+                _rs.append(ppm[_i] << 8 | ppm[_i + 1])
+                _gs.append(ppm[_i + 2] << 8 | ppm[_i + 3])
+                _bs.append(ppm[_i + 4] << 8 | ppm[_i + 5])
+            else:
+                _rs.append(ppm[_i])
+                _gs.append(ppm[_i + 1])
+                _bs.append(ppm[_i + 2])
+    if not _rs:
+        return None
+    return (sorted(_rs)[len(_rs) // 2],
+            sorted(_gs)[len(_gs) // 2],
+            sorted(_bs)[len(_bs) // 2])
+
+
+def _colorfix_gain(r, g, b, peak=255):
+    """中性点 RGB → (gain_r, gain_g, gain_b, '#rrggbb')；太亮/太暗返回 None。
+
+    增益 = 三通道均值 / 本通道 ⇒ 套上 colorchannelmixer 后该点三通道相等（实测精确到 ±1）。
+
+    ⚠️ 拒绝过曝/欠曝点：反算增益在那里会发散（1/0 或 4.0 上限），纠正后整片被压暗或撑爆。
+    PS 的灰点吸管同样只认中间调，这是同一件事。
+    """
+    if peak <= 0:
+        return None
+    if max(r, g, b) >= int(peak * 0.973) or min(r, g, b) <= int(peak * 0.031):
+        return None
+    _mean = (r + g + b) / 3.0
+    if _mean <= 0:
+        return None
+    _sc = 255.0 / peak
+    _hex = "#%02x%02x%02x" % (int(round(r * _sc)), int(round(g * _sc)), int(round(b * _sc)))
+    return (_mean / r, _mean / g, _mean / b, _hex)
+
+
+def _colorfix_maxrgb_gain(ppm, off, w, h, bpp=1, pct=0.99):
+    """整帧 Max-RGB 完美反射 → 吸管同款 (gain_r,gain_g,gain_b,'#rrggbb')；拒绝返回 None。
+
+    来自 video_cut.lua 按 5：抽当前帧 → 每通道取 **99 分位**（避开坏点/少量饱和高光，
+    即 ISP 完美反射/White Patch 的高百分位改进版）→ 把三通道高分位拉成中性灰 →
+    colorchannelmixer。全自动、不用手动点位置。
+
+    🔴 与吸管同源：写进 `colorfix_wb_*` 后走同一条 `_colorfix_wb()` 链 ⇒ 存盘往返 /
+       撤销 / 右键清除 / 摘要 全部白拿，不新增键、不新开机制。
+    🔴 只能是「取一帧算固定增益」：ffmpeg 没有 max-rgb 高百分位滤镜，做不到灰世界
+       那种**逐帧**统计；这是与灰世界互补的取舍（灰世界怕单色大色块，Max-RGB 怕无白点）。
+    """
+    if not ppm or w <= 0 or h <= 0:
+        return None
+    _step = 3 * bpp
+    _rs, _gs, _bs = [], [], []
+    _n = w * h
+    for _p in range(_n):
+        _i = off + _p * _step
+        if _i + _step > len(ppm):
+            break
+        if bpp == 2:
+            _rs.append(ppm[_i] << 8 | ppm[_i + 1])
+            _gs.append(ppm[_i + 2] << 8 | ppm[_i + 3])
+            _bs.append(ppm[_i + 4] << 8 | ppm[_i + 5])
+        else:
+            _rs.append(ppm[_i])
+            _gs.append(ppm[_i + 1])
+            _bs.append(ppm[_i + 2])
+    if not _rs:
+        return None
+
+    def _percentile(arr):
+        arr.sort()
+        # lua percentile_sorted: ceil(#t * pct) 是 1-based 下标 ⇒ 这里 (-1) 换 0-based
+        _idx = max(0, min(len(arr) - 1, int(math.ceil(len(arr) * pct)) - 1))
+        return arr[_idx]
+
+    _r, _g, _b = _percentile(_rs), _percentile(_gs), _percentile(_bs)
+    _peak = 65535 if bpp == 2 else 255
+    # lua 按 5 的闸：min<=8 或 max>=253（8bit）⇒ 按 peak 等比放大，16bit 也不误判
+    if min(_r, _g, _b) <= round(_peak * 8.0 / 255) or \
+            max(_r, _g, _b) >= round(_peak * 253.0 / 255):
+        return None
+    _mean = (_r + _g + _b) / 3.0
+    def _clamp(v):
+        return max(0.1, min(4.0, v))
+    _sc = 255.0 / _peak
+    _hex = "#%02x%02x%02x" % (int(round(_r * _sc)), int(round(_g * _sc)), int(round(_b * _sc)))
+    return (_clamp(_mean / _r), _clamp(_mean / _g), _clamp(_mean / _b), _hex)
+
+
+def _colorfix_summary(s):
+    """主窗那行摘要：一眼看出当前开了什么（子窗每次改动都回写）。"""
+    _bits = []
+    _m = str((s or {}).get("colorfix_mode") or "").strip()
+    if _m in COLORFIX_MODES:
+        _bits.append(colorfix_display_name(_m))
+    if _colorfix_wb(s or {}):
+        _bits.append(_("吸管白平衡"))
+    if str((s or {}).get("colorfix_acv") or "").strip():
+        _bits.append(_("PS 曲线"))
+    _lf = _opt_float((s or {}).get("colorfix_lift"), 0.0) or 0.0
+    if abs(_lf) > 1e-6:
+        _bits.append(_("亮度%+.2f") % _lf)
+    return " + ".join(_bits) if _bits else _("未启用")
+
+
+def _colorfix_norm_opts(s, strength=None):
+    """normalize 的参数段。黑白点就是默认值，故不写（写出来纯属噪音）。"""
+    _sm = _opt_float(s.get("colorfix_smoothing"), 1.0)
+    _sm = 0 if _sm is None else int(round(_sm))
+    _ind = _opt_float(s.get("colorfix_independence"), 1.0)
+    _ind = 1.0 if _ind is None else max(0.0, min(1.0, _ind))
+    _p = ["blackpt=black", "whitept=white",
+          "smoothing=%d" % max(0, _sm),
+          "independence=%.3f" % _ind]
+    if strength is not None:
+        _p.append("strength=%.3f" % max(0.0, min(1.0, strength)))
+    return "normalize=" + ":".join(_p)
+
+
+def _colorfix_src_setparams(s):
+    """线性模式要的色彩标记：源已标就不插，未知就按 bt709 补。
+
+    实测：MP4 里 `color_primaries/transfer` 是 unknown 才是常态（手机、OBS 录屏、
+    多数剪辑导出）。zscale 拿不到输入色彩空间就 `no path between colorspaces`。
+    `setparams` 只改帧元数据、不改一个像素 ⇒ 本来就是 bt709 的素材零副作用；
+    真是 SD/601 素材才略有偏差，此时由子窗探测到的真实标记覆盖（`colorfix_src_*`）。
+    """
+    _p = str(s.get("colorfix_src_primaries") or "").strip()
+    _t = str(s.get("colorfix_src_transfer") or "").strip()
+    _m = str(s.get("colorfix_src_matrix") or "").strip()
+    if _p and _t and _m:
+        return ""       # 源已标记，zscale 直接用，不插任何东西
+    return ("setparams=color_primaries=%s:color_trc=%s:colorspace=%s"
+            % (_p or "bt709", _t or "bt709", _m or "bt709"))
+
+
+def _colorfix_wb(s):
+    """吸管白平衡的通道增益 → colorchannelmixer；三通道都≈1 返回 ""。"""
+    try:
+        _r = float(s.get("colorfix_wb_r", 1.0) or 1.0)
+        _g = float(s.get("colorfix_wb_g", 1.0) or 1.0)
+        _b = float(s.get("colorfix_wb_b", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        return ""
+    if max(abs(_r - 1.0), abs(_g - 1.0), abs(_b - 1.0)) < 5e-4:
+        return ""
+    # 0.1~4 钳位：近黑点反算增益会发散（1/0），真那么黑也不该靠乘法救
+    def _clamp(v):
+        return max(0.1, min(4.0, v))
+    return "colorchannelmixer=rr=%.4f:gg=%.4f:bb=%.4f" % (_clamp(_r), _clamp(_g), _clamp(_b))
+
+
+def _colorfix_clear_wb_pick(s):
+    """只清吸管白平衡的 4 个键（主窗右键「颜色纠正」/ 子窗「清除」共用）。
+
+    🔴 只动吸管，灰世界 / 自动色阶 / 一键增强 / PS 曲线等其它纠正一律不碰 ——
+    用户右键「颜色纠正」要的是「快速取消刚才 Alt 点的那个效果」，不是清空整块。
+    """
+    s["colorfix_wb_r"] = 1.0
+    s["colorfix_wb_g"] = 1.0
+    s["colorfix_wb_b"] = 1.0
+    s["colorfix_wb_hex"] = ""
+
+
+def _colorfix_acv_filter(s):
+    """PS 曲线文件 → `curves=psfile=`；未设 / 转义失败返回 ""。
+
+    路径转义复用 `_sendcmd_escaped`（反斜杠→正斜杠 + 盘符冒号转成 `C\\:`），
+    与用户给的 `F\\:/Temp/2/33/1/1.acv` 同款形态。含单引号直接放弃（会截断 filter 参数）。
+    """
+    _p = str(s.get("colorfix_acv") or "").strip()
+    if not _p:
+        return ""
+    _esc = _sendcmd_escaped(_p)
+    if not _esc:
+        return ""
+    if " " in _esc:
+        _esc = "'%s'" % _esc
+    return "curves=psfile=%s" % _esc
+
+
+def _build_colorfix_chain(s):
+    """enhance_settings → 颜色纠正滤镜串；什么都没开返回 ""。纯函数、不做能力降级。"""
+    if not s:
+        return ""
+    _mode = str(s.get("colorfix_mode") or "").strip()
+    if _mode not in COLORFIX_MODES:
+        _mode = ""
+    _lift = _opt_float(s.get("colorfix_lift"), 0.0)
+    _lift = 0.0 if _lift is None else max(-0.3, min(0.5, _lift))
+    _st = _opt_float(s.get("colorfix_strength"), 1.0)
+    _st = 1.0 if _st is None else max(0.0, min(1.0, _st))
+
+    _wb = _colorfix_wb(s)
+    _acv = _colorfix_acv_filter(s)
+    if not _mode and not _wb and not _acv and abs(_lift) < 1e-6:
+        return ""
+    if _mode and _st <= 0.0:
+        # 强度 0 = 该方式关闭；吸管 / PS 曲线 / 亮度补偿各有独立开关，照常生效
+        _mode = ""
+
+    out = []
+    if _wb:
+        out.append(_wb)                       # 先定白点，再谈其它
+    if _mode == "grayworld":
+        out.append("grayworld")
+        out.append("format=yuv420p")          # 约束 1：16bit 收口
+    elif _mode in COLORFIX_USES_LINEAR:
+        _sp = _colorfix_src_setparams(s)
+        if _sp:
+            out.append(_sp)                   # 约束 2：无标记源先打标记
+        out.append("zscale=transfer=linear,grayworld,zscale=transfer=bt709")
+        out.append("format=yuv420p")
+        if _mode == "linear_gw_norm":
+            out.append(_colorfix_norm_opts(s, _st))
+    elif _mode == "normalize":
+        out.append(_colorfix_norm_opts(s, _st))
+    elif _mode == "strong":
+        out.append(_colorfix_norm_opts(s, _st))
+        _u = _opt_float(s.get("colorfix_unsharp"), 0.6)
+        _u = 0.6 if _u is None else max(0.0, min(1.5, _u))
+        _tail = _preserve_colorbalance_lightness(_COLORFIX_STRONG_TAIL.format(u=_u))
+        _scaled = _scale_look_chain(_tail, _st)
+        if _scaled:
+            out.append(_scaled)
+    if _acv:
+        out.append(_acv)
+    if abs(_lift) >= 1e-6:
+        out.append("eq=brightness=%.3f" % _lift)   # 约束 3：线性模式提亮回来
+    return ",".join(out)
 
 
 # ======================================================================
@@ -15291,12 +15715,17 @@ def build_video_filter_chain(settings: Dict[str, Any], include_subtitle: bool = 
         # 缩放算法（2026-10-08）：自动/非法 → 空串（不写 flags，走 ffmpeg 默认）
         _alg = _norm_scale_algorithm(settings.get("scale_algorithm", ""))
         _alg_s = (":" + "flags=" + _alg) if _alg else ""
+        # 🔴 setsar 手动开关（2026-12-02）：必须做成 scale 的 `reset_sar=1` 参数，
+        # 不能链尾追加裸 setsar=1 —— 后者只抹元数据、画面仍是方像素（真机实测）。
+        # 精确缩放 1080:1920 + 开关 ⇒ anamorphic 素材按显示比例出真竖条像素。
+        # reset_sar 只在开关开启时拼入，默认空串 = 命令逐字节不变。
+        _reset_sar = ":reset_sar=1" if str(settings.get("scale_setsar", "") or "") == "1" else ""
         if method == "width" and w:
             filters.append(f"scale={w}:-2{_alg_s}")
         elif method == "height" and h:
             filters.append(f"scale=-2:{h}{_alg_s}")
         elif method == "exact" and w and h:
-            filters.append(f"scale={w}:{h}{_alg_s}")
+            filters.append(f"scale={w}:{h}{_alg_s}{_reset_sar}")
 
     # ----- 绿幕/纯色抠像（子视频水印/画中画，默认位置）-----
     # 插在缩放之后 → 小图抠（性能）；且颜色校正/色相/反色在其后 → 不影响抠像。
@@ -15378,6 +15807,19 @@ def build_video_filter_chain(settings: Dict[str, Any], include_subtitle: bool = 
         matrix = enhance_settings.get("colorspace_matrix", "bt709:bt2020")
         filters.append(f"colormatrix={matrix}")
 
+    # ----- 颜色纠正（colorfix，2026-11-29）-----
+    # 排在 eq / hue / look **之前**：先中和偏色，再调基础影调，最后叠风格。
+    # enable 不在这里挂 —— 由下方「增强滤镜统一时间段」那一段统一处理
+    # （`_enh_slice` 从 enh_start_idx 切到链尾，天然包含本段；且 `_enh_with_enable`
+    #  会自动跳过 format/zscale/setparams 这三个不支持 timeline 的）。
+    if enhance_settings:
+        _cf_chain = _build_colorfix_chain(enhance_settings)
+        if _cf_chain:
+            # 🔴 必须**拆成单个滤镜**再 append（不能把整条逗号链当一个元素）：
+            # 后面 `_enh_slice` 按元素挂 enable，整串会被当成一个「名叫 grayworld,format」
+            # 的滤镜 —— 跳过表失效，enable 挂到 format 上，整条链起不来（2026-11-29 踩过）。
+            filters.extend([_p for _p in _cf_chain.split(",") if _p.strip()])
+
     # ----- 颜色校正（eq）-----
     if enhance_settings:
         eq_parts = []
@@ -15439,7 +15881,11 @@ def build_video_filter_chain(settings: Dict[str, Any], include_subtitle: bool = 
         _enh_en = _build_enh_seg_enable(enhance_settings, _enh_sp)
     if _enh_en:
         _enh_slice = filters[enh_start_idx:]
-        filters[enh_start_idx:] = [f + _region_enable_suffix(_enh_en, f) for f in _enh_slice]
+        # 2026-11-29：跳过 format/zscale/setparams —— 挂 enable 会让整条链初始化失败
+        # （`Timeline ('enable' option) not supported with filter 'xxx'`），见 _enh_with_enable。
+        # 这里以前是逐字挂后缀，于是「HDR 色调映射 + 启用时间段」一直是坏的（tonemap 段
+        # 里有 zscale=t=linear 与 format=gbrpf32le）。跳过它们等于常开，只是多一次格式转换。
+        filters[enh_start_idx:] = [_enh_with_enable(_enh_en, f) for f in _enh_slice]
 
     # ----- 风格预设（look）-----
     # 纯内置滤镜链、无外部 LUT；强度 i<=0 时跳过（退化为恒等）。
@@ -17637,10 +18083,31 @@ def estimate_text_size(text: str, font_path: str, font_size: int) -> Tuple[int, 
     return max(tw, fs), th
 
 
+# 末端「按目标比例扩画布」的常用比例预设（标签 → (宽, 高)；用户 2026-11-30 定案 D1）
+ASPECT_PRESETS_VALUES = {
+    "9:16（竖屏）": (9, 16),
+    "9:20（长竖屏）": (9, 20),
+    "16:9（横屏）": (16, 9),
+    "4:3": (4, 3),
+    "1:1（方形）": (1, 1),
+    "2.39:1（宽银幕）": (239, 100),
+    "自定义": None,
+}
+
+
+def ffmpeg_pad_color(value) -> str:
+    """颜色值 → ffmpeg pad 的 color 参数：#RRGGBB→0xRRGGBB；颜色名透传；空→black。
+    末端「边框」与「按目标比例扩画布」共用唯一出处（2026-11-30，避免两处颜色转换漂移）。"""
+    c = (value or "").strip() if isinstance(value, str) else ""
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", c):
+        return "0x" + c[1:].upper()
+    return c or "black"
+
+
 def build_preview_border_frag(eh) -> str:
     """末端边框 → pad 滤镜片段（预览路径共用，iw/ih 表达式，无需知道绝对尺寸）。
     返回 'pad=trunc((iw+L+R+1)/2)*2:trunc((ih+T+B+1)/2)*2:L:T:color=C' 或 ''（未启用/全 0 边距）。
-    与正式命令 _apply_end_handling_cmd 的 pad 注入同构（#RRGGBB→0xRRGGBB、颜色名透传、trunc 偶数化）。
+    与正式命令 _apply_end_handling_cmd 的 pad 注入同构（颜色经 ffmpeg_pad_color、trunc 偶数化）。
     播放预览（-vf/lavfi-complex）、快照（filter_complex）、封装实时预览（lavfi-complex）三处共用。"""
     if not eh:
         return ""
@@ -17655,13 +18122,41 @@ def build_preview_border_frag(eh) -> str:
         return ""
     if t + b + l + r <= 0:
         return ""
-    _bc = (eh.get("border_color", "") or "").strip()
-    if re.fullmatch(r"#[0-9a-fA-F]{6}", _bc):
-        _pad_c = "0x" + _bc[1:].upper()
-    else:
-        _pad_c = _bc if _bc else "black"
     return (f"pad=trunc((iw+{l}+{r}+1)/2)*2:trunc((ih+{t}+{b}+1)/2)*2:"
-            f"{l}:{t}:color={_pad_c}")
+            f"{l}:{t}:color={ffmpeg_pad_color(eh.get('border_color'))}")
+
+
+def build_aspect_pad_frag(eh) -> str:
+    """末端「按目标比例扩画布」→ pad 滤镜片段（成片/预览共用，运行时 iw/ih，无需预知前面尺寸）。
+
+    内容**不缩放**、居中；画布按目标宽高比 TW:TH 扩展：
+      · 目标更"高/窄"（TW*ih <= TH*iw）→ 保持宽、扩高
+      · 目标更"宽/扁" → 保持高、扩宽
+      · 恰好匹配 → 保持宽分支算出原高，pad 无副作用
+    偶数化：保持维度用 `trunc((iw+1)/2)*2`（整数，与边框同款）；按比例的维度用 `ceil(x/2)*2`。
+    🔴 比例算出的值（如 iw*20/9）是**浮点**，`trunc((x+1)/2)*2` 在浮点上会少 2px
+    （实测 1081×1921 目标9:20：trunc 得 2402 < 输入 1921 对应的正确值 2404）⇒ 必须用 ceil。
+    🔴 更不能 `trunc(x/2)*2`：奇数源会算得比输入小 ⇒ ffmpeg 报
+    `Padded dimensions cannot be smaller than input dimensions` 整条失败（2026-11-30 实测）。
+
+    表达式含逗号 ⇒ 必须用单引号包住整个 if(...)，否则被当作滤镜分隔符。
+    未启用 / 比例非法（≤0）→ 返回 ''（零回归）。
+    """
+    if not eh or not eh.get("aspect_pad_enabled", False):
+        return ""
+    try:
+        tw = int(eh.get("aspect_pad_w", 0) or 0)
+        th = int(eh.get("aspect_pad_h", 0) or 0)
+    except (ValueError, TypeError):
+        return ""
+    if tw <= 0 or th <= 0:
+        return ""
+    # 🔴 ffmpeg 条件只能用 lte(a,b) 双参数；`if(a<=b,…)` 会报 `Missing ')' or too many args`（实测）。
+    _cond = f"lte({tw}*ih,{th}*iw)"
+    _w = f"if({_cond},trunc((iw+1)/2)*2,ceil(ih*{tw}/{th}/2)*2)"
+    _h = f"if({_cond},ceil(iw*{th}/{tw}/2)*2,trunc((ih+1)/2)*2)"
+    return (f"pad=w='{_w}':h='{_h}':x='(ow-iw)/2':y='(oh-ih)/2':"
+            f"color={ffmpeg_pad_color(eh.get('aspect_pad_color'))}")
 
 
 def scale_preview_border_px(eh, factor):
@@ -18031,7 +18526,7 @@ def untiled_frame_size(w, h, settings) -> Tuple[int, int]:
 FRAME_LIVE_KEYS = (
     "crop_enabled", "crop_left", "crop_top", "crop_width", "crop_height",
     "scale_enabled", "scale_method", "scale_algorithm", "scale_width", "scale_height",
-    "rotate", "vflip", "hflip",
+    "scale_setsar", "rotate", "vflip", "hflip",
 )
 
 
@@ -19307,6 +19802,79 @@ def _sar_effective_after_prefilter(sar_pair, pre_filter):
     except Exception:
         pass
     return sar_pair
+
+def exact_canvas_note_of(settings, canvas_w, canvas_h, render_size=None):
+    """位置编辑器「画布由精确缩放决定」提示的**唯一判据**（2026-12-02 口径收口）。
+
+    只给「画布就是主视频渲染尺寸」的窗口用（文字水印位置/文字水印航点/子视频水印位置/
+    子视频水印航点/画中画·叠加位置/主视频 pad 偏移）。子视频自身盒画布（遮罩可视化选区、
+    遮罩轨迹坐标）与节点/组画布一律不提示 —— 那里的画布不是主视频精确缩放的结果。
+
+    两个条件同时成立才 True：
+      ① 该语境主视频设置确实开了精确缩放（scale_enabled + scale_method=="exact"）；
+      ② 画布尺寸就是该主视频的渲染尺寸：
+         render_size=None ⇒ 调用方已自证画布直接取自主视频渲染尺寸（如画中画编辑器
+         `_get_canvas_size(主视频)`、文字水印航点 `_main_render_size()`）；
+         非 None ⇒ 按实际相等判，pad 改写画布 / 组盒 / 节点盒会自然为 False。
+    """
+    try:
+        s = settings or {}
+        if not s.get("scale_enabled"):
+            return False
+        if str(s.get("scale_method", "") or "") != "exact":
+            return False
+        if render_size:
+            return ((int(render_size[0]), int(render_size[1]))
+                    == (int(canvas_w), int(canvas_h)))
+        return True
+    except Exception:
+        return False
+
+
+def sar_display_size(canvas_w, canvas_h, sar_pair):
+    """画布编码尺寸 → 播放显示尺寸（SAR 拉伸；方形像素原样返回）。
+
+    「文字水印 / 位置编辑器只要勾了开关就自动算出新尺寸」的唯一算法出处：
+    `_generic_overlay_editor` 的装框/背景帧/坐标换算全部经这里，门禁直接跑它。
+    竖向 SAR（如 9:16）保持宽度、拉高；横向 SAR 保持高度、拉宽（与播放器同一口径）。
+    """
+    if not sar_pair:
+        return canvas_w, canvas_h
+    _sn, _sd = sar_pair
+    if _sd > _sn:
+        return canvas_w, max(1, int(round(canvas_h * _sd / _sn)))
+    return max(1, int(round(canvas_w * _sn / _sd))), canvas_h
+
+
+def sar_display_pair(app, settings, probe_file, pre_filter=""):
+    """位置/坐标类编辑器 SAR 显示拉伸的**唯一判据**（2026-12-02 口径收口）。
+
+    返回 (sn, sd) 或 None；None = 不拉伸，画布按编码像素显示。所有带坐标的编辑器
+    （`_generic_overlay_editor`）都必须经这里取判据，不许各自调 `get_video_pixel_aspect`。
+
+    两条铁律（用户 2026-12-02 拍板）：
+    1. **收口到手动开关**：`scale_setsar != "1"` ⇒ 一律 None。旧的「探到 SAR 就无条件
+       自动拉伸」（2026-09-07 e6b2e85）作废 —— 否则不勾开关文字水印就已经竖、且与
+       右侧预览「勾才竖」的口径永远对不上。
+    2. **精确尺寸为准**：`scale_enabled` + `scale_method=="exact"` ⇒ None。用户已明确
+       指定目标画布（如 1080:1920），再叠源 SAR 会二次拉伸成「超级一条竖」。
+
+    probe_file 必须是**带 SAR 元数据的真实视频**：节点语境把真实帧落成 PPM 当
+    `content_file`，PPM 无 SAR ⇒ 调用方经 `sar_source_file` 透传原始视频路径。
+    """
+    _s = settings or {}
+    if str(_s.get("scale_setsar", "") or "") != "1":
+        return None
+    if _s.get("scale_enabled") and str(_s.get("scale_method", "") or "") == "exact":
+        return None
+    if not probe_file or not os.path.exists(str(probe_file)):
+        return None
+    try:
+        _sar = get_video_pixel_aspect(app.ffprobe_cmd, probe_file)
+    except Exception:
+        _sar = None
+    return _sar_effective_after_prefilter(_sar, pre_filter)
+
 
 def get_video_display_geometry(ffprobe_cmd: str, file_path: str):
     """编码尺寸 + 播放显示几何（SAR 拉伸后）。
@@ -23239,14 +23807,22 @@ def resolve_enh_preview_source(filter_frame):
     return _src
 
 
-def _pv_fit_scale(box_w, box_h):
+def _pv_fit_scale(box_w, box_h, setsar=""):
     """实时预览统一的「等比装框」尾段 —— 四支 `build_*_preview_cmd` 与节点语境右侧预览共用。
 
     等比缩到能塞进框内（`force_original_aspect_ratio=decrease`）+ 一道偶数对齐
     （yuv420p 色度对齐；PPM 无 alpha 但保持与导出同样的偶数习惯）。
     ⛔ 全仓只此一份：任何预览命令的尾段都必须调它，别另抄字符串（抄一份就漂一份）。
+
+    setsar="1"（2026-12-02 手动竖屏开关）：给装框 scale 加 `reset_sar=1`，让
+    「编码正方形、播放竖屏」的 anamorphic 素材按**显示比例**装框——实测 160x160
+    + SAR 9/16 在 320x250 框内得到 141x250 真竖条像素（而默认写法出 250x250 方像素
+    + SAR 9/16，PPM 丢 SAR 后显示成正方形）。🔴 必须加在 scale 里（reset_sar），
+    不能链尾追加裸 setsar=1 —— 那只会把已算成方像素的帧的 SAR 元数据抹平，
+    画面仍是正方形。正常素材（SAR 1:1）加不加逐像素一致。
     """
-    return (f"scale={int(box_w)}:{int(box_h)}:force_original_aspect_ratio=decrease,"
+    _reset = ":reset_sar=1" if str(setsar or "") == "1" else ""
+    return (f"scale={int(box_w)}:{int(box_h)}:force_original_aspect_ratio=decrease{_reset},"
             f"scale=trunc(iw/2)*2:trunc(ih/2)*2")
 
 
@@ -23254,7 +23830,7 @@ _PV_CHAIN_THEN_FIT = "chain_then_fit"   # 链跑原始尺寸 → 最后等比装
 _PV_FIT_THEN_CHAIN = "fit_then_chain"   # 先装框 → 链跑小图（增强：nlmeans 等重滤镜）
 
 
-def _pv_compose_vf(frags, t, static_image, box_w, box_h, order):
+def _pv_compose_vf(frags, t, static_image, box_w, box_h, order, setsar=""):
     """把业务片段装配成最终 `-vf` 链：时间戳还原归位 + 装框按**显式链序**插入。
 
     frags       该预览的业务片段（增强链 / 区域链 / 网格+边框 / 遮罩链+棋盘底），
@@ -23269,7 +23845,7 @@ def _pv_compose_vf(frags, t, static_image, box_w, box_h, order):
     _parts = []
     if not static_image:
         _parts.append(f"setpts=PTS+{_ffsec(t)}/TB")
-    _fit = _pv_fit_scale(box_w, box_h)
+    _fit = _pv_fit_scale(box_w, box_h, setsar=setsar)
     if order == _PV_FIT_THEN_CHAIN:
         _parts.append(_fit)
         _parts.extend(_frags)
@@ -23298,7 +23874,7 @@ def _pv_frame_argv(ffmpeg_cmd, src, t, vf, static_image):
 
 def build_enhance_preview_cmd(ffmpeg_cmd, src, t, enhance_settings=None,
                               static_image=False, speed_factor=1.0,
-                              box_w=400, box_h=340, node_cb=None):
+                              box_w=400, box_h=340, node_cb=None, setsar=""):
     """构造「增强滤镜实时预览」的单帧命令 —— 纯内存 PPM 输出（pipe:1），零磁盘写、无 PIL。
 
     三条口径（改这里请先看 preview.md 铁律 6 / 16 与 ffmpeg-notes）：
@@ -23331,7 +23907,7 @@ def build_enhance_preview_cmd(ffmpeg_cmd, src, t, enhance_settings=None,
             include_subtitle=False, include_speed=False, include_trim=False,
             include_format=False, include_scale=False, include_fade=False,
             include_mask=False,             chroma_settings=None)
-    _fit = _pv_fit_scale(box_w, box_h)
+    _fit = _pv_fit_scale(box_w, box_h, setsar=setsar)
     if node_cb is not None:
         _tail = [_fit] + ([_enh] if _enh else [])
         _ncmd = None
@@ -23342,12 +23918,12 @@ def build_enhance_preview_cmd(ffmpeg_cmd, src, t, enhance_settings=None,
         if _ncmd:
             return _ncmd
     # 链序 = fit_then_chain：先缩到小图再跑增强（nlmeans 这类重滤镜在小图上才即时返回）。
-    _vf = _pv_compose_vf([_enh], t, static_image, box_w, box_h, _PV_FIT_THEN_CHAIN)
+    _vf = _pv_compose_vf([_enh], t, static_image, box_w, box_h, _PV_FIT_THEN_CHAIN, setsar=setsar)
     return _pv_frame_argv(ffmpeg_cmd, src, t, _vf, static_image)
 
 
 def build_blur_preview_cmd(ffmpeg_cmd, src, t, blur_settings=None,
-                           static_image=False, box_w=300, box_h=240):
+                           static_image=False, box_w=300, box_h=240, setsar=""):
     """构造「去水印 / 模糊（含局部区域效果）实时预览」的单帧命令 —— 纯内存 PPM 输出。
 
     与 `build_enhance_preview_cmd` 同款口径（preview.md 铁律 6 / 16）：
@@ -23374,7 +23950,7 @@ def build_blur_preview_cmd(ffmpeg_cmd, src, t, blur_settings=None,
         if _blur:
             _frags.append(_blur)             # 原样拼接，不做能力降级
     # 链序 = chain_then_fit：区域链坐标以**原始画面**为准，装框必须排最后（否则坐标整体错位）。
-    _vf = _pv_compose_vf(_frags, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT)
+    _vf = _pv_compose_vf(_frags, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT, setsar=setsar)
     return _pv_frame_argv(ffmpeg_cmd, src, t, _vf, static_image)
 
 
@@ -23414,11 +23990,16 @@ def build_end_overlay_frags(end_settings=None):
         _out.append(f"{_grid},{border_frag}" if (after and border_frag) else _grid)
     elif border_frag:
         _out.append(border_frag)
+    # 按目标比例扩画布（2026-11-30）：与成片同序，链尾最外层（网格/边框之后）。
+    # 逗号接到最后一段尾部即可（pad 单入单出，与边框同款）。无前面段时 _out 为空，本段独立成链。
+    _aspect_frag = build_aspect_pad_frag(eh)
+    if _aspect_frag:
+        _out.append(_aspect_frag)
     return _out
 
 
 def build_end_preview_cmd(ffmpeg_cmd, src, t, end_settings=None, base_settings=None,
-                          static_image=False, box_w=320, box_h=250):
+                          static_image=False, box_w=320, box_h=250, setsar=""):
     """构造「末端处理（多画面拼接 + 边框）实时预览」的单帧命令 —— 纯内存 PPM 输出。
 
     与 `build_blur_preview_cmd` 同款口径（preview.md 铁律 5 / 6 / 16）：
@@ -23450,7 +24031,7 @@ def build_end_preview_cmd(ffmpeg_cmd, src, t, end_settings=None, base_settings=N
     eh = dict(end_settings or {})
     _vf.extend(build_end_overlay_frags(eh))
     # 链序 = chain_then_fit：网格/边框按真实像素排布，最后整体等比装框（比例与成品一致）。
-    _vf_out = _pv_compose_vf(_vf, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT)
+    _vf_out = _pv_compose_vf(_vf, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT, setsar=setsar)
     return _pv_frame_argv(ffmpeg_cmd, src, t, _vf_out, static_image)
 
 
@@ -23606,7 +24187,7 @@ def chain_may_produce_alpha(fc):
 
 def build_mask_preview_cmd(ffmpeg_cmd, src, t, mask_settings=None,
                            static_image=False, box_w=300, box_h=240,
-                           pre_filter=""):
+                           pre_filter="", setsar=""):
     """构造「遮罩 / 透明蒙版实时预览」的单帧命令 —— 纯内存 PPM 输出。
 
     与 `build_blur_preview_cmd` 完全同款口径（preview.md 铁律 6 / 16）：
@@ -23638,7 +24219,7 @@ def build_mask_preview_cmd(ffmpeg_cmd, src, t, mask_settings=None,
         _vf_parts.append(build_mask_checker_underlay())
     # 链序 = chain_then_fit：遮罩坐标基于最终渲染帧 ⇒ 装框必须最后；棋盘底又必须在装框前
     # （scale 会丢 alpha）—— 两个顺序都是实测钉死的，见 build_mask_checker_underlay。
-    _vf = _pv_compose_vf(_vf_parts, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT)
+    _vf = _pv_compose_vf(_vf_parts, t, static_image, box_w, box_h, _PV_CHAIN_THEN_FIT, setsar=setsar)
     return _pv_frame_argv(ffmpeg_cmd, src, t, _vf, static_image)
 
 
@@ -24012,7 +24593,7 @@ class LiveFramePreview(ttk.Frame):
     def __init__(self, master, app, get_src, build_cmd, status_extra=None,
                  time_value="3", title=None,
                  hint=None, tip=None, status_tip=None,
-                 box_w=420, box_h=360, precheck=None, **kw):
+                 box_w=420, box_h=360, precheck=None, on_wb_pick=None, **kw):
         super().__init__(master, **kw)
         self.app = app
         if title is None:
@@ -24028,6 +24609,9 @@ class LiveFramePreview(ttk.Frame):
         # ⛔ 只**提示**不修正：预览必须与导出同源同参数，静默夹紧坐标会让预览撒谎。
         # None = 不自检（既有 5 个挂载点行为完全不变）。
         self._precheck = precheck
+        # 可选「Alt+按住看原图时点击取色」回调 `{gain_r,gain_g,gain_b,hex}` → 调用方写设置。
+        # None = 不启用（本项目其他挂载点逐字节不变）；只在高级增强主窗传入。
+        self._on_wb_pick = on_wb_pick
         self.time_var = tk.StringVar(value=str(time_value))
         self._st = {"src": "", "t": -1.0, "static": False, "orig": None, "proc": None,
                     "holding": False, "after": None, "bw": 0, "bh": 0, "sug": None,
@@ -24064,7 +24648,7 @@ class LiveFramePreview(ttk.Frame):
         self.image_label = tk.Label(cv, text=_("正在取帧…"), anchor=tk.CENTER,
                                     background="#ffffff", foreground="#777777")
         self.image_label.pack(fill=tk.BOTH, expand=True, padx=3, pady=3)
-        self.image_label.bind("<ButtonPress-1>", lambda _e: self._hold(True))
+        self.image_label.bind("<ButtonPress-1>", self._on_press)
         self.image_label.bind("<ButtonRelease-1>", lambda _e: self._hold(False))
         cv.bind("<Configure>", self._on_resize)
         # 可选「绘制层」（叠加在预览图上的编辑器辅助线；仅 set_overlay_drawer 时创建）。
@@ -24458,6 +25042,52 @@ class LiveFramePreview(ttk.Frame):
         if ppm is not None:
             self._paint(ppm)
 
+    def _on_press(self, ev):
+        """左键按下：普通 = 只看原图；Alt+ = 看原图并就地取色。
+
+        🔴 不另绑 `<Alt-Button-1>`：修饰符未列出的绑定本身就会在 Alt 时触发，
+        在同一个控件上再绑一条只会把这条顶掉或制造双触发。这里直接读 event.state
+        的 Alt 位（0x20000），普通按住的路径与原实现逐字节一致。
+        """
+        self._hold(True)
+        if not self._on_wb_pick or not (int(getattr(ev, "state", 0) or 0) & 0x20000):
+            return
+        self._pick_wb(ev)
+
+    def _pick_wb(self, ev):
+        """Alt+点击取色：从 `_st['orig']` 算吸管增益（零额外 ffmpeg、零落盘）。
+
+        🔴 吸管铁律：只在**未套增强的基帧**上取色。这里 orig 正是 mode='orig' 缓存的
+        那张 PPM，也就是屏幕上按住时看到的那张 —— 所见即所取，不会「越吸越偏」。
+        它已按预览框缩放，故点击坐标直接就是这张图里的像素坐标（只需扣 Label 居中黑边）。
+        """
+        ppm = self._st.get("orig")
+        if not ppm:
+            self.status_var.set(_("原帧还没取到，稍后再点"))
+            return
+        w, h, off, maxval = _ppm_meta_from_bytes(ppm)
+        if w <= 0 or h <= 0:
+            self.status_var.set(_("原帧解析失败，无法取色"))
+            return
+        lw, lh = self.image_label.winfo_width(), self.image_label.winfo_height()
+        x = int(ev.x) - max(0, (lw - w) // 2)
+        y = int(ev.y) - max(0, (lh - h) // 2)
+        if not (0 <= x < w and 0 <= y < h):
+            return
+        bpp = 2 if maxval > 255 else 1
+        peak = 65535 if bpp == 2 else 255
+        rgb = _colorfix_sample_ppm(ppm, off, w, h, x, y, bpp)
+        if not rgb:
+            return
+        gain = _colorfix_gain(rgb[0], rgb[1], rgb[2], peak)
+        if not gain:
+            self.status_var.set(_("这点太亮或太暗，换中间调的灰点"))
+            return
+        self.status_var.set(_("取样 %s  增益 %.3f / %.3f / %.3f")
+                            % (gain[3], gain[0], gain[1], gain[2]))
+        with suppress(Exception):
+            self._on_wb_pick(gain)
+
     def _hold(self, on):
         self._st["holding"] = on
         self._show_current()
@@ -24744,6 +25374,23 @@ class VideoFilterFrame(ttk.LabelFrame):
             # 风格预设（look，2026-10-02）：下拉选预设(token) + 强度(0..1)，纯内置滤镜链
             "style_preset": "",
             "style_intensity": 1.0,
+            # 颜色纠正（colorfix，2026-11-29）：把画面「调回中性」，与 look 正交、排在它之前。
+            # 入口是「高级增强」窗颜色校正块里的按钮（开子窗）；字段与 look 同级，
+            # 因此 per-track 快照 / 时间段 / 实时预览全部沿用 look 那条路。
+            "colorfix_mode": "",               # token；空=不启用
+            "colorfix_strength": 1.0,          # 0..1（灰世界没有原生强度，见 _build_colorfix_chain）
+            "colorfix_smoothing": 1,           # normalize 时间平滑（整数，0=关闭）
+            "colorfix_independence": 1.0,      # normalize 通道独立度（0=三通道联动，1=独立）
+            "colorfix_lift": 0.0,              # 链尾 eq=brightness 微调；默认 0（灰世界本身不改亮度）
+            "colorfix_unsharp": 0.6,           # 一键增强配方的锐化强度
+            "colorfix_wb_r": 1.0,              # 吸管白平衡增益（三通道全 1 = 未启用）
+            "colorfix_wb_g": 1.0,
+            "colorfix_wb_b": 1.0,
+            "colorfix_wb_hex": "",             # 取样点回显 #rrggbb（仅 UI 用，不进滤镜）
+            "colorfix_acv": "",                # PS 曲线文件（.acv）
+            "colorfix_src_primaries": "",      # 源自带色彩标记；子窗打开时探测，拼链时决定要不要 setparams
+            "colorfix_src_transfer": "",
+            "colorfix_src_matrix": "",
             # 网格/扫描线（drawgrid，2026-10-23）：独立叠加特效，与 look 正交
             "grid_enabled": False,
             "grid_w": GRID_DEFAULTS["w"],
@@ -24859,14 +25506,25 @@ class VideoFilterFrame(ttk.LabelFrame):
         # ⚠️ 不放主区下拉框（缩放行横向空间已很紧）：改挂到下面 ⇄ 按钮的**右键菜单**，
         #    菜单项自带「中文用途 + 英文算法名」⇒ 不必再开一层弹窗。
         self.scale_algorithm = tk.StringVar(value=_("自动"))
-        # ⇄ = 左键交换宽高 / 右键选缩放算法
+        # setsar 手动开关（2026-12-02）：默认空串 = 不写，正常文件零影响。
+        # 精确缩放 1080:1920 配 setsar=1 ⇒ 正方形编码素材手动拉成竖屏（与播放器显示一致）；
+        # 走 ⇄ 右键菜单勾选，不占缩放行横向空间。输出链 + 转换页预览（管道/播放器）同时生效。
+        self.scale_setsar = tk.StringVar(value="")
+        # ⇄ = 左键交换宽高 / 右键选缩放算法 + 强制 SAR=1
         self.swap_btn = ttk.Button(scale_frame, text="⇄", command=self._swap_width_height, width=3)
         self.swap_btn.pack(side=tk.LEFT, padx=2)
         # tooltip（2026-10-08）：首段说「交换宽高 / 右键选算法」，后面整段是各算法说明
         # （右键菜单项没法挂 tooltip，完整说明只能集中在这里）。
         # 换行统一用 \n\n（段间空一行）——与全局 tooltip 惯例一致，本项目不画分隔线。
         ToolTip(self.swap_btn,
-                _("交换宽高（左键）；右键选择缩放算法\n\n"
+                _("交换宽高（左键）；右键选缩放算法 / 强制 SAR=1\n\n"
+                "🔴 强制 SAR=1：配合「精确宽×高」用，比如填 1080×1920 + 勾此项，\n"
+                "  可把「编码正方形、播放竖屏」的素材（HandBrake 默认 anamorphic）\n"
+                "  手动拉成竖屏。默认不勾 = 一个字都不写，正常文件零影响。\n"
+                "  输出链 + 主预览（管道/播放器）都生效；自定义参数框里写 setsar=1 不进预览链。\n"
+                "  ⚠️ 单独勾选只影响程序内部的预览路径（右侧预览 / 位置编辑器）；\n"
+                "     需要成品真正变竖，请使用「精确宽×高」（输出 scale=W:H:reset_sar=1 真像素），\n"
+                "     只有 SAR 元数据的话，不认 SAR 的播放器/二次转码后仍会是正方形。\n\n"
                 "缩放（重采样）算法。默认「自动」= 交给 ffmpeg（本机实测默认 bicubic）。\n"
                 "• 放大首选，锐利、细节保留好（略慢）：lanczos\n"
                 "• 放大次选，比 lanczos 柔和一点，也很锐：spline\n"
@@ -25178,8 +25836,22 @@ class VideoFilterFrame(ttk.LabelFrame):
             _mark = "✓ " if _val == _cur else "   "
             _menu.add_command(label=_mark + _label,
                               command=lambda v=_val: self._set_scale_algorithm(v))
+        # setsar 正交开关（2026-12-02）：与算法单选无关，独立勾。
+        _menu.add_separator()
+        _sar_on = str(self.scale_setsar.get() or "") == "1"
+        _menu.add_command(label=("✓ " if _sar_on else "   ") +
+                          _("强制 SAR=1（正方形素材配精确缩放拉成竖屏）"),
+                          command=self._toggle_scale_setsar)
         with suppress(Exception):
             _menu.tk_popup(event.x_root, event.y_root)
+
+    def _toggle_scale_setsar(self):
+        """⇄ 右键「强制 SAR=1」勾选翻面：空串 ↔ "1"，默认空不写 chain。"""
+        self.scale_setsar.set("" if str(self.scale_setsar.get() or "") == "1" else "1")
+        _cb = getattr(self, "refresh_cb", None)
+        if _cb:
+            with suppress(Exception):
+                _cb()
 
     def _set_scale_algorithm(self, value):
         """选缩放算法（右键菜单回调）：canonical 恒英文；空串显示为「自动」。
@@ -25806,11 +26478,40 @@ class VideoFilterFrame(ttk.LabelFrame):
                 _("亮度/对比度/饱和度/伽马 → eq 滤镜；色相/色饱和度 → hue 滤镜。\n"
                 "• 色相 -180~180：整条色相环正好一圈（一度一档，-180 与 +180 是同一个色）\n"
                 "• 色饱和度：相对原图的增减量，0=原样、-1=完全去色(灰)、+1=双倍饱和"))
-        reset_btn = ttk.Button(color_frame, text=_("重置默认值"),
-                               command=lambda: [eq_brightness_var.set(0.0), eq_contrast_var.set(1.0),
-                                                eq_saturation_var.set(1.0), eq_gamma_var.set(1.0),
-                                                hue_angle_var.set(0.0), hue_saturation_var.set(0.0)])
-        reset_btn.grid(row=3, column=0, columnspan=2, pady=5)
+        # 动作行（用户 2026-11-29：重置默认值 + 颜色纠正 放**同一行**，左→右，按钮不带省略号）
+        cf_row = ttk.Frame(color_frame)
+        cf_row.grid(row=3, column=0, columnspan=2, sticky="we", pady=5)
+        reset_btn = ttk.Button(
+            cf_row, text=_("重置默认值"),
+            command=lambda: [eq_brightness_var.set(0.0), eq_contrast_var.set(1.0),
+                             eq_saturation_var.set(1.0), eq_gamma_var.set(1.0),
+                             hue_angle_var.set(0.0), hue_saturation_var.set(0.0)])
+        reset_btn.pack(side=tk.LEFT)
+
+        # 颜色纠正（colorfix，2026-11-29）：按钮开子窗 —— 左栏已堆满且**没有滚动条**，
+        # 再塞 3 行滑块会挤压降噪/风格/时间段（用户定案：增强窗内按钮开子窗）。
+        # 摘要跟着按钮同一行，让「开了什么」不开子窗也一眼可见。
+        self.colorfix_summary_var = tk.StringVar(value=_colorfix_summary(self.enhance_settings))
+
+        def _cf_changed():
+            self.colorfix_summary_var.set(_colorfix_summary(self.enhance_settings))
+            with suppress(Exception):
+                pv.schedule()
+
+        self.colorfix_btn = ttk.Button(
+            cf_row, text=_("颜色纠正"), width=10,
+            command=lambda: self.open_colorfix_window(on_change=_cf_changed))
+        self.colorfix_btn.pack(side=tk.LEFT, padx=(10, 0))
+        ttk.Label(cf_row, textvariable=self.colorfix_summary_var, foreground="#555555",
+                  wraplength=260, justify=tk.LEFT).pack(side=tk.LEFT, padx=(8, 0))
+        ToolTip(self.colorfix_btn,
+                _("把偏色的画面调回中性（与「风格预设」正交：先纠正、再叠风格）：\n"
+                "• 灰世界白平衡 / 线性灰世界：全自动，按画面统计拉平三通道\n"
+                "• 自动色阶：逐帧把最暗拉到黑、最亮拉到白（纯色/雾天慎用）\n"
+                "• 一键增强配方：色阶+对比+色彩平衡+S曲线+锐化（风格化）\n"
+                "• 吸管白平衡：在预览图上点一个中性灰点，自动算增益\n"
+                "• 🔴 右键本按钮 = 快速清除吸管白平衡（其它纠正不动，不用进子窗）\n"
+                "• PS 曲线：载入 .acv 文件"))
 
         # 风格预设（look）：下拉选预设 + 强度滑块，纯内置滤镜链（无外部 LUT）
         style_frame = ttk.LabelFrame(right_frame, text=_("风格预设 (look)"), padding="5")
@@ -25923,6 +26624,22 @@ class VideoFilterFrame(ttk.LabelFrame):
                 # 显示名→token 走 _style_display_to_token（认不出来返回空串 = 不选预设）
                 "style_preset": _style_display_to_token(self.style_preset_var.get()),
                 "style_intensity": round(self.style_intensity_var.get(), 3),
+                # 颜色纠正：字段由子窗直接写 enhance_settings（子窗有自己的变量集），
+                # 这里只做**原样透传** —— 否则「保存并关闭」会用主窗的旧快照把子窗刚写的值盖回去。
+                "colorfix_mode": str(self.enhance_settings.get("colorfix_mode", "") or ""),
+                "colorfix_strength": self.enhance_settings.get("colorfix_strength", 1.0),
+                "colorfix_smoothing": self.enhance_settings.get("colorfix_smoothing", 1),
+                "colorfix_independence": self.enhance_settings.get("colorfix_independence", 1.0),
+                "colorfix_lift": self.enhance_settings.get("colorfix_lift", 0.0),
+                "colorfix_unsharp": self.enhance_settings.get("colorfix_unsharp", 0.6),
+                "colorfix_wb_r": self.enhance_settings.get("colorfix_wb_r", 1.0),
+                "colorfix_wb_g": self.enhance_settings.get("colorfix_wb_g", 1.0),
+                "colorfix_wb_b": self.enhance_settings.get("colorfix_wb_b", 1.0),
+                "colorfix_wb_hex": str(self.enhance_settings.get("colorfix_wb_hex", "") or ""),
+                "colorfix_acv": str(self.enhance_settings.get("colorfix_acv", "") or ""),
+                "colorfix_src_primaries": str(self.enhance_settings.get("colorfix_src_primaries", "") or ""),
+                "colorfix_src_transfer": str(self.enhance_settings.get("colorfix_src_transfer", "") or ""),
+                "colorfix_src_matrix": str(self.enhance_settings.get("colorfix_src_matrix", "") or ""),
                 # 网格/扫描线（drawgrid）：独立叠加特效，与 look 正交。
                 # 存「间隔 + 粗细」两个可感知量；h 由 _build_grid_filter 相加得出。
                 "grid_enabled": self.grid_enabled.get(),
@@ -25960,38 +26677,76 @@ class VideoFilterFrame(ttk.LabelFrame):
             _mode="proc" → 带本窗口全部增强设置。两条都走 build_enhance_preview_cmd，
             与正式导出同源（预览=导出），链上一律不做能力降级（见该函数注释里的铁律）。
             """)
+            try:
+                _sar = str(self.app.get_current_settings().get("scale_setsar", "") or "")
+            except Exception:
+                _sar = ""
             return build_enhance_preview_cmd(
                 self.app.ffmpeg_cmd, _src, _t,
                 enhance_settings=(None if _mode == "orig" else _pv_collect_enh()),
                 static_image=_static, speed_factor=_pv_speed(),
-                box_w=_bw, box_h=_bh,
+                box_w=_bw, box_h=_bh, setsar=_sar,
                 # 节点/组父行语境（filt_frame 挂了 node_preview_cb）⇒ 画面取**节点输出**
                 # （组父行 = 包装盒合成画面），与左侧「🎯 可视化选区」同源；不挂 = 旧路径。
                 node_cb=getattr(self, "node_preview_cb", None))
+
+        # Alt+吸管取色的回显：状态行固定 2 行，借 status_extra 一起刷 ——
+        # 否则 _on_proc 在 150ms 后会把它覆盖成「尺寸 · 取帧秒数」，用户看不到取了什么。
+        _wb_pick_note = [""]
 
         def _pv_status_extra(_t, _static):
             _("""状态行追加文案：取帧点落在生效区间外时说明「画面为原样」并给建议秒数。
 
             不明说的话用户会当成「调了参数没生效」（2026-10-03 反馈：默认 3s vs 结束 2s）。
             """)
+            _note = _wb_pick_note[0]
+            _tail = (" · " + _note) if _note else ""
             _cov, _sug = enh_seg_probe_time(_pv_collect_enh(), _t, _pv_speed())
             if _cov:
-                return "", None
+                return _note, None
             _msg = _("取帧点在生效区间外：画面为原样")
             if _static:
-                return _msg + _("（静态图片只有这一帧，请取消「启用时间段」）"), None
+                return _msg + _("（静态图片只有这一帧，请取消「启用时间段」）") + _tail, None
             if _sug is not None:
-                return _msg + _('，建议 {0:.2f}s（点此跳过去）').format(_sug), _sug
-            return _msg + _("，可取消「启用时间段」再看"), None
+                return _msg + _('，建议 {0:.2f}s（点此跳过去）').format(_sug) + _tail, _sug
+            return _msg + _("，可取消「启用时间段」再看") + _tail, None
+
+        def _wb_pick(gain):
+            """Alt+按住看原帧并点击取色 → 立即写吸管增益、刷新摘要与右侧预览。
+
+            与颜色纠正子窗写同一组 enhance_settings 键；_pv_collect_enh 原样透传，
+            所以「保存并关闭」不会把 Alt 取到的值盖回旧快照。
+            """
+            self.enhance_settings["colorfix_wb_r"] = round(gain[0], 4)
+            self.enhance_settings["colorfix_wb_g"] = round(gain[1], 4)
+            self.enhance_settings["colorfix_wb_b"] = round(gain[2], 4)
+            self.enhance_settings["colorfix_wb_hex"] = gain[3]
+            _wb_pick_note[0] = _("Alt 取样 %s  增益 %.3f/%.3f/%.3f") % (
+                gain[3], gain[0], gain[1], gain[2])
+            _cf_changed()
+
+        def _wb_clear_quick(_e=None):
+            """右键「颜色纠正」按钮：只清吸管白平衡，其它纠正不动。
+
+            走与 Alt+取色相同的 _cf_changed() 刷新链，松开/刷新后直接看到清掉后的效果；
+            不弹确认框、不进子窗，要的就是一步取消。ttk.Button 的 Button-3 不触发 command，
+            所以左键开子窗照旧（同项目 self.write_back_btn 的既定做法）。
+            """
+            _colorfix_clear_wb_pick(self.enhance_settings)
+            _wb_pick_note[0] = _("已清除吸管白平衡")
+            _cf_changed()
+
+        self.colorfix_btn.bind("<Button-3>", _wb_clear_quick)
 
         pv = LiveFramePreview(
             paned, self.app,
             get_src=lambda: resolve_enh_preview_source(self),
             build_cmd=_pv_build,
             status_extra=_pv_status_extra,
+            on_wb_pick=_wb_pick,
             time_value=str(self.enhance_settings.get("enh_preview_time", "3")),
             title=_("实时预览（内存中）"),
-            hint=_("按住图片看原图，松开看效果（不改磁盘）"),
+            hint=_("按住看原图 · Alt+按住点击=吸管白平衡 · 松开看效果"),
             status_tip=(_("这一帧的信息：像素尺寸 · 取帧秒数。\n"
                         "启用时间段后若取帧点落在区间外，画面会是原样（看着像没生效）——\n"
                         "此时这里会给出建议秒数，单击即可跳过去。")),
@@ -26003,6 +26758,8 @@ class VideoFilterFrame(ttk.LabelFrame):
                  "  落在区间外就是原样画面（默认 3s 常在这类早段窗口之外）。\n"
                  "  下方状态行会标明并给出建议秒数，点一下即可跳过去\n"
                  "• 全程 ffmpeg 管道 + tk.PhotoImage，不写任何临时文件、不引入 PIL\n"
+                 "• 🔴 Alt + 按住图片 = 看未纠正的原帧，在上面点一下即取该点做吸管白平衡\n"
+                 "  （取色与显示是同一张缓存帧，零额外抽帧；松开即看到纠正效果）\n"
                  "• 为让预览跟手，画面会先缩到预览尺寸再套链：颜色类效果与全分辨率一致，\n"
                  "  仅降噪/锐化的强度观感会随分辨率略有差异")))
         paned.add(pv, weight=1)
@@ -26064,6 +26821,405 @@ class VideoFilterFrame(ttk.LabelFrame):
 
 
 
+
+    def open_colorfix_window(self, on_change=None):
+        """颜色纠正子窗（用户 2026-11-29 定案：入口在「颜色校正」块里，不塞左栏）。
+
+        为什么不塞左栏：高级增强窗固定 1220×730 且左栏**没有滚动条**，降噪/锐化/去块/
+        色彩 6 滑块/HDR/风格/反色/时间段已经堆满；而且吸管需要一张能点的图，塞不进去。
+        字段与风格预设同级（同进 enhance_settings）⇒ per-track 快照 / 时间段 enable /
+        主窗实时预览全部沿用同一条路，不新开机制。
+
+        🔴 吸管铁律：**永远在未套链的基帧上取色**（_base_ppm）。若在效果图上取，
+        第二下就会越吸越偏 —— 因为取到的是「已经纠正过」的像素。
+        """
+        if not self.app:
+            return
+        win = tk.Toplevel(self)
+        win.withdraw()
+        win.title(_("颜色纠正"))
+        win.transient(self)
+        win.grab_set()
+        center_window(win, 600, 730)
+
+        _s = self.enhance_settings
+        _snap = {k: _s.get(k) for k in COLORFIX_KEYS}
+        try:
+            _t = float(str(self._enh_pv_time.get()).strip())
+        except Exception:
+            # 没走增强窗直接开本窗时没有 _enh_pv_time：退回存盘的取帧秒数，
+            # 再不行就 0（短视频 `-ss 3` 会直接抽不到帧，_draw_preview 里还有一次 0 兜底）
+            _t = _opt_float(_s.get("enh_preview_time"), 0.0) or 0.0
+        try:
+            _src = resolve_enh_preview_source(self) or ""
+        except Exception:
+            _src = ""
+
+        main = ttk.Frame(win, padding="10")
+        main.pack(fill=tk.BOTH, expand=True)
+
+        # ---------------- 纠正方式 ----------------
+        mode_row = ttk.Frame(main)
+        mode_row.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(mode_row, text=_("纠正方式"), width=8).pack(side=tk.LEFT)
+        cf_mode = tk.StringVar()
+        _cur_mode = str(_s.get("colorfix_mode") or "")
+        cf_mode.set(colorfix_display_name(_cur_mode) if _cur_mode in COLORFIX_MODES else _("无"))
+        ttk.Combobox(mode_row, textvariable=cf_mode, values=colorfix_choices(),
+                     state="readonly", width=20).pack(side=tk.LEFT, padx=5)
+        mode_tip = tk.StringVar()
+        ttk.Label(main, textvariable=mode_tip, foreground="#555555",
+                  wraplength=560, justify=tk.LEFT).pack(fill=tk.X, padx=(8, 0))
+
+        # ---------------- 强度 ----------------
+        st_row = ttk.Frame(main)
+        st_row.pack(fill=tk.X, pady=4)
+        ttk.Label(st_row, text=_("强度"), width=8).pack(side=tk.LEFT)
+        cf_st = tk.DoubleVar(value=float(_s.get("colorfix_strength", 1.0) or 1.0))
+        st_scale = ttk.Scale(st_row, from_=0.0, to=1.0, variable=cf_st,
+                             orient=tk.HORIZONTAL, length=300)
+        st_scale.pack(side=tk.LEFT, padx=5, fill=tk.X, expand=True)
+        st_val = ttk.Label(st_row, width=7, anchor=tk.E)
+        st_val.pack(side=tk.LEFT)
+
+        # ---------------- 参数 ----------------
+        pf = ttk.LabelFrame(main, text=_("参数（灰色 = 当前方式不用）"), padding="6")
+        pf.pack(fill=tk.X, pady=6)
+        _params = {}
+
+        def _mk_param(label, var, frm, to, fmt, tip, key):
+            row = ttk.Frame(pf)
+            row.pack(fill=tk.X, pady=1)
+            lbl = ttk.Label(row, text=label, width=12)
+            lbl.pack(side=tk.LEFT)
+            sc = ttk.Scale(row, from_=frm, to=to, variable=var,
+                           orient=tk.HORIZONTAL, length=300)
+            sc.pack(side=tk.LEFT, padx=4, fill=tk.X, expand=True)
+            val = ttk.Label(row, text=fmt.format(var.get()), width=7, anchor=tk.E)
+            val.pack(side=tk.LEFT)
+            ToolTip(lbl, tip)
+            ToolTip(sc, tip)
+
+            def _upd(*_a):
+                with suppress(Exception):
+                    val.config(text=fmt.format(var.get()))
+            var.trace_add("write", _upd)
+            _params[key] = (lbl, sc, val)
+
+        cf_sm = tk.DoubleVar(value=float(_s.get("colorfix_smoothing", 1) or 0))
+        cf_ind = tk.DoubleVar(value=float(_s.get("colorfix_independence", 1.0) or 0.0))
+        cf_lift = tk.DoubleVar(value=float(_s.get("colorfix_lift", 0.0) or 0.0))
+        cf_sharp = tk.DoubleVar(value=float(_s.get("colorfix_unsharp", 0.6) or 0.0))
+        _mk_param(_("平滑（抗闪）"), cf_sm, 0, 4, "{:.0f}",
+                  _("只对「自动色阶」有效。逐帧统计 min/max 会放大帧间闪烁，\n"
+                  "平滑按时间窗平均这个统计值。0=关闭，2~4 更稳但反应更慢。"), "norm")
+        _mk_param(_("独立度"), cf_ind, 0.0, 1.0, "{:.2f}",
+                  _("只对「自动色阶」有效。1=三通道各自拉伸（顺带纠正色偏，\n"
+                  "但可能改变色相）；0=三通道联动（纯影调，不动色偏）。"), "norm")
+        _mk_param(_("亮度补偿"), cf_lift, -0.15, 0.30, "{:+.3f}",
+                  _("链尾加 eq=brightness，所有方式都生效。\n"
+                  "灰世界本身基本不改亮度（实测 107.08→107.14），所以默认 0；\n"
+                  "线性版会亮约 4%、自动色阶亮约 9%，觉得过了就往负拉。"), "lift")
+        _mk_param(_("锐化强度"), cf_sharp, 0.0, 1.5, "{:.2f}",
+                  _("只对「一键增强配方」有效（unsharp=5:5:a）。"), "sharp")
+
+        # ---------------- 吸管白平衡 ----------------
+        wb_frame = ttk.LabelFrame(main, text=_("吸管白平衡（点击下方预览图取色）"), padding="6")
+        wb_frame.pack(fill=tk.X, pady=6)
+        wb_row = ttk.Frame(wb_frame)
+        wb_row.pack(fill=tk.X)
+        wb_tip = tk.StringVar()
+        ttk.Label(wb_row, textvariable=wb_tip, width=34, anchor=tk.W).pack(side=tk.LEFT)
+
+        def _wb_apply(gain, note):
+            """吸管 / Max-RGB 共用：写同一组 colorfix_wb_* 键 + 状态提示 + 刷新。
+
+            🔴 先 `_recalc()` 再 set：`_recalc` 内部 `_wb_refresh()` 会重写 wb_tip，
+               顺序反了提示会被「未启用 / 取样…」盖掉。
+            """
+            _s["colorfix_wb_r"] = round(gain[0], 4)
+            _s["colorfix_wb_g"] = round(gain[1], 4)
+            _s["colorfix_wb_b"] = round(gain[2], 4)
+            _s["colorfix_wb_hex"] = gain[3]
+            _recalc()
+            wb_tip.set(note)
+
+        def _wb_maxrgb():
+            """Max-RGB 完美反射（video_cut.lua 按 5）：全自动整帧 99 分位取色。
+
+            取色帧用 `_base['ppm']`（未套链的原始帧，吸管铁律同款）；抽不到帧就提示。
+            """
+            _ppm = _base.get("ppm") or b""
+            if not _ppm or _base.get("w", 0) <= 0 or _base.get("h", 0) <= 0:
+                wb_tip.set(_("原帧还没取到，稍后再点"))
+                return
+            _gain = _colorfix_maxrgb_gain(
+                _ppm, _base.get("off", 0), _base.get("w", 0), _base.get("h", 0),
+                _base.get("bpp", 1))
+            if not _gain:
+                wb_tip.set(_("整帧过暗/过曝，增益会发散，请换一帧"))
+                return
+            _wb_apply(_gain, _("Max-RGB %s  增益 %.3f / %.3f / %.3f")
+                      % (_gain[3], _gain[0], _gain[1], _gain[2]))
+
+        def _wb_clear():
+            _colorfix_clear_wb_pick(_s)   # 与主窗右键同一套复位逻辑，避免两处漂移
+            _recalc()
+            wb_tip.set(_("已清除白平衡"))
+
+        ttk.Button(wb_row, text=_("Max-RGB 完美反射"), width=17,
+                   command=_wb_maxrgb).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(wb_row, text=_("清除"), width=6, command=_wb_clear).pack(side=tk.LEFT, padx=6)
+        ToolTip(wb_frame,
+                _("白平衡两种取法（结果都写同一组增益，可互相覆盖）：\n"
+                "  · 吸管：在下面预览图上点一个**本该是中性灰/白**的地方（白墙、灰卡、白纸）。\n"
+                "  · Max-RGB 完美反射：全自动，整帧取每通道 99 分位（避开坏点/高光）\n"
+                "    → 拉成中性灰，不用手动取色；怕无白点/整帧过曝，与灰世界互补。\n"
+                "取色用的是**原始帧**（未套本窗滤镜），所以反复取色不会越吸越偏。\n"
+                "🔴 Max-RGB 是「抽一帧算固定增益」，不是灰世界那种逐帧统计（ffmpeg 无此滤镜）。"))
+
+        # ---------------- PS 曲线 ----------------
+        acv_frame = ttk.LabelFrame(main, text=_("PS 曲线 (.acv)"), padding="6")
+        acv_frame.pack(fill=tk.X, pady=6)
+        acv_row = ttk.Frame(acv_frame)
+        acv_row.pack(fill=tk.X)
+        cf_acv = tk.StringVar(value=str(_s.get("colorfix_acv") or ""))
+        ttk.Entry(acv_row, textvariable=cf_acv).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def _acv_browse():
+            _p = filedialog.askopenfilename(
+                parent=win, title=_("选择 Photoshop 曲线文件"),
+                filetypes=[(_("Photoshop 曲线"), "*.acv"), (_("所有文件"), "*.*")])
+            if _p:
+                cf_acv.set(_p.replace("/", "\\"))
+
+        ttk.Button(acv_row, text=_("浏览…"), width=7, command=_acv_browse).pack(side=tk.LEFT, padx=4)
+        ttk.Button(acv_row, text=_("清除"), width=6,
+                   command=lambda: cf_acv.set("")).pack(side=tk.LEFT)
+        ToolTip(acv_frame,
+                _("从 Photoshop / 兼容工具导出的 .acv 曲线文件（复合 + R/G/B 四条都能读）。\n"
+                "与上面的纠正方式叠加生效（先纠正、再套曲线）。"))
+
+        # ---------------- 预览图（点击取色） ----------------
+        pv_frame = ttk.LabelFrame(main, text=_("预览（点击取中性灰点）"), padding="4")
+        pv_frame.pack(fill=tk.BOTH, expand=True, pady=6)
+        img_lbl = tk.Label(pv_frame, bg="#141414", fg="#999", cursor="crosshair",
+                           text=_("正在取帧…"), height=14, name="cfpreview")
+        img_lbl.pack(fill=tk.BOTH, expand=True)
+
+        chain_var = tk.StringVar()
+        ttk.Label(main, textvariable=chain_var, font=("TkFixedFont", 8),
+                  foreground="#555555", wraplength=560, justify=tk.LEFT).pack(fill=tk.X)
+
+        # ---------------- 状态 ----------------
+        _base = {"ppm": b"", "w": 0, "h": 0, "off": 0, "job": None,
+                 "t": -1.0, "dw": 0, "dh": 0}
+
+        def _write_back():
+            _s.update({
+                "colorfix_mode": colorfix_display_to_token(cf_mode.get()),
+                "colorfix_strength": round(float(cf_st.get()), 3),
+                "colorfix_smoothing": max(0, int(round(cf_sm.get()))),
+                "colorfix_independence": round(float(cf_ind.get()), 3),
+                "colorfix_lift": round(float(cf_lift.get()), 3),
+                "colorfix_unsharp": round(float(cf_sharp.get()), 2),
+                "colorfix_acv": cf_acv.get().strip(),
+            })
+
+        def _sync_states():
+            _m = colorfix_display_to_token(cf_mode.get())
+            _on = {
+                "norm": _m in COLORFIX_USES_NORMALIZE,
+                "sharp": _m == "strong",
+                "lift": True,
+            }
+            for _k, _w in _params.items():
+                for _c in _w:
+                    try:
+                        _c.state(["!disabled"] if _on.get(_k, True) else ["disabled"])
+                    except Exception:
+                        pass
+            for _c in (st_scale, st_val):
+                try:
+                    _c.state(["!disabled"] if _m in COLORFIX_USES_NORMALIZE else ["disabled"])
+                except Exception:
+                    pass
+
+        def _load_base_ppm():
+            """抽「取色帧」：**不带任何滤镜**的原始帧（吸管铁律的落点）。
+
+            🔴 必须与显示帧分开抽：显示帧套 colorfix 链（所见即所得），但取色只能落在
+            原始像素上。两者共用一帧时，第二下点击取到的是「已经纠正过」的中性灰，
+            增益≈1 ⇒ 界面在「纠正 / 还原」之间来回跳（用户 2026-11-29 真机报的就是这个）。
+            同一秒只抽一次：本窗没有时间控件，_t 不变，缓存可一直复用（省一次解码）。
+            """
+            nonlocal _t
+            if _base.get("ppm") and abs(float(_base.get("t", -1.0)) - _t) < 1e-6:
+                return True
+            for _try in ((_t,) if _t <= 0 else (_t, 0.0)):
+                # 🔴 等比装框走公共 _pv_fit_scale（与四支预览同口径）；target 必须传 None，
+                #    否则 _extract_frame_scaled 会再追加 scale=480:270 把等比结果硬拉回去。
+                _w, _h, _ppm = _extract_frame_scaled(
+                    self.app.ffmpeg_cmd, _src, _try,
+                    pre_vf="format=rgb24," + _pv_fit_scale(480, 270))
+                if _ppm:
+                    break
+            else:
+                # 短视频：设的取帧秒数超过时长 ⇒ -ss 之后没有帧，退回首帧也失败
+                return False
+            _m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)", _ppm[:80])
+            if not _m:
+                return False
+            _t = _try
+            _bw, _bh, _mx = int(_m.group(1)), int(_m.group(2)), int(_m.group(3))
+            # format=rgb24 ⇒ 恒 8bit；16bit 分支留作通用兜底（取色按 2 字节步长走）
+            _base.update(ppm=_ppm, w=_bw, h=_bh, off=_m.end() + 1,
+                         bpp=(2 if _mx != 255 else 1), mx=_mx, t=_t)
+            return True
+
+        def _draw_preview():
+            nonlocal _t
+            _base["job"] = None
+            if not _src:
+                img_lbl.config(image="", text=_("（没有可预览的源文件）"))
+                return
+            # 显示帧：套当前 colorfix 链（所见即所得）
+            _chain = _build_colorfix_chain(_s)
+            _pf = (_chain + ",format=rgb24") if _chain else "format=rgb24"
+            # 🔴 等比装框走公共 _pv_fit_scale；target 必须传 None（理由同 _load_base_ppm）。
+            _fit_pf = _pf + "," + _pv_fit_scale(480, 270)
+            _w, _h, _ppm = _extract_frame_scaled(
+                self.app.ffmpeg_cmd, _src, _t, pre_vf=_fit_pf)
+            if not _ppm and _t > 0:
+                # 短视频：设的取帧秒数超过时长 ⇒ -ss 之后没有帧。退回首帧重试一次，
+                # 否则用户看到的是「源文件不可读」（误导）。
+                _w, _h, _ppm = _extract_frame_scaled(
+                    self.app.ffmpeg_cmd, _src, 0.0, pre_vf=_fit_pf)
+                if _ppm:
+                    _t = 0.0
+            # 取色帧：原始帧，抽失败不影响显示
+            _load_base_ppm()
+            if not _ppm:
+                img_lbl.config(image="", text=_("（取帧失败：源文件不可读或该时间点无帧）"))
+                return
+            # 点击坐标按显示帧量偏移，这里记下它的尺寸
+            _base.update(dw=_w, dh=_h)
+            try:
+                _ph = tk.PhotoImage(data=_ppm)
+            except Exception:
+                img_lbl.config(image="", text=_("（Tk 无法显示该帧）"))
+                return
+            img_lbl.config(image=_ph, text="")
+            img_lbl.image = _ph
+
+        def _schedule_draw():
+            if _base["job"]:
+                try:
+                    win.after_cancel(_base["job"])
+                except Exception:
+                    pass
+            _base["job"] = win.after(260, _draw_preview)
+
+        def _recalc(redraw=True):
+            _write_back()
+            _chain = _build_colorfix_chain(_s)
+            chain_var.set(_chain.replace(",", ", ") if _chain
+                          else _("（未启用：不会改变画面）"))
+            _modal = colorfix_display_to_token(cf_mode.get())
+            mode_tip.set(_(COLORFIX_MODES[_modal][1]) if _modal else
+                         _("选一个纠正方式；吸管 / PS 曲线 / 亮度补偿可以单独用。"))
+            _sync_states()
+            _wb_refresh()
+            if on_change:
+                with suppress(Exception):
+                    on_change()
+            if redraw:
+                _schedule_draw()
+
+        def _wb_refresh():
+            _r = float(_s.get("colorfix_wb_r", 1.0) or 1.0)
+            _g = float(_s.get("colorfix_wb_g", 1.0) or 1.0)
+            _b = float(_s.get("colorfix_wb_b", 1.0) or 1.0)
+            if max(abs(_r - 1), abs(_g - 1), abs(_b - 1)) < 5e-4:
+                wb_tip.set(_("未启用（点预览图取色）"))
+            else:
+                _hex = str(_s.get("colorfix_wb_hex") or "")
+                wb_tip.set(_("取样 %s  增益 %.3f / %.3f / %.3f") % (_hex or "-", _r, _g, _b))
+
+        # ---------------- 点击取色 ----------------
+        def _on_click(ev):
+            _ppm, _bw, _bh = _base.get("ppm") or b"", _base.get("w") or 0, _base.get("h") or 0
+            if not _ppm or _bw <= 0 or _bh <= 0:
+                return
+            # 点击落在**显示帧**上（套过链的那张），取色落在**基帧**上：
+            # 两者同源同时间点、尺寸一般相同，仍按显示帧量偏移再按比例映射坐标。
+            _dw = _base.get("dw") or _bw
+            _dh = _base.get("dh") or _bh
+            # 图片在 Label 里居中：减去黑边偏移
+            _lw, _lh = img_lbl.winfo_width(), img_lbl.winfo_height()
+            _x = int(ev.x) - max(0, (_lw - _dw) // 2)
+            _y = int(ev.y) - max(0, (_lh - _dh) // 2)
+            if _x < 0 or _y < 0 or _x >= _dw or _y >= _dh:
+                return
+            _sx = min(_bw - 1, int(_x * _bw / max(1, _dw)))
+            _sy = min(_bh - 1, int(_y * _bh / max(1, _dh)))
+            _bpp = _base.get("bpp", 1)
+            _off = _base.get("off", 0)
+            _rgb = _colorfix_sample_ppm(_ppm, _off, _bw, _bh, _sx, _sy, _bpp)
+            if not _rgb:
+                return
+            _peak = 65535 if _bpp == 2 else 255
+            _gain = _colorfix_gain(_rgb[0], _rgb[1], _rgb[2], _peak)
+            if not _gain:
+                messagebox.showinfo(
+                    _("这个点不能用来定白平衡"),
+                    _("取到的颜色是 (%d, %d, %d)：\n"
+                    "太亮（接近过曝）或太暗（接近全黑）的点，增益会发散，\n"
+                    "纠正后整片会被压暗或撑爆。\n\n"
+                    "请换一个**介于中间调**的中性灰/白点（白墙、灰卡、白纸）。")
+                    % (_rgb[0], _rgb[1], _rgb[2]), parent=win)
+                return
+            _wb_apply(_gain, _("取样 %s  增益 %.3f / %.3f / %.3f")
+                      % (_gain[3], _gain[0], _gain[1], _gain[2]))
+
+        img_lbl.bind("<Button-1>", _on_click)
+
+        # ---------------- 任意改动 → 实时回写 ----------------
+        for _v in (cf_mode, cf_st, cf_sm, cf_ind, cf_lift, cf_sharp, cf_acv):
+            _v.trace_add("write", lambda *_a: _recalc())
+
+        # ---------------- 底部按钮 ----------------
+        bf = ttk.Frame(main)
+        bf.pack(fill=tk.X, pady=(6, 0))
+
+        def _ok():
+            _write_back()
+            if on_change:
+                with suppress(Exception):
+                    on_change()
+            win.destroy()
+
+        def _cancel():
+            for _k, _v in _snap.items():
+                if _v is None:
+                    _s.pop(_k, None)
+                else:
+                    _s[_k] = _v
+            if on_change:
+                with suppress(Exception):
+                    on_change()
+            win.destroy()
+
+        # Windows 惯例：确定在左、取消在右（原顺序是 macOS 风格，2026-11-30 用户要求对调）
+        ttk.Button(bf, text=_("取消"), width=10, command=_cancel).pack(side=tk.RIGHT)
+        ttk.Button(bf, text=_("确定"), width=10, command=_ok).pack(side=tk.RIGHT, padx=4)
+        win.protocol("WM_DELETE_WINDOW", _cancel)
+
+        # 首帧：先出基帧（吸管要用），再按当前设置重绘一次
+        _recalc(redraw=False)
+        _draw_preview()
+        win.deiconify()
+        return win
 
     def open_crop_editor(self, file_path=None, x_var=None, y_var=None, w_var=None, h_var=None,
                          frame_extractor=None, helper_rect=None, helper_label=None,
@@ -27110,6 +28266,9 @@ class VideoFilterFrame(ttk.LabelFrame):
         # 通用编辑器对静态图取内容帧只认第 0 帧（_extract_frame_scaled 的图片短路），
         # 故同时把关键帧时间统一按 0 秒取（见 _canvas_editor_dialog 的 node_src 透传）。
         node_src = False
+        # 🔴 2026-12-02：SAR 判据必须探测**带 SAR 元数据的原始视频**；下面节点语境会把
+        #   input_file 换成落盘的 PPM（无 SAR）⇒ 先留存原始路径，供位置编辑器勾开关时判拉伸。
+        sar_source_file = input_file
         if _nf_os and _nf_ex is not None:
             try:
                 _sw, _sh, _sd = _nf_ex(input_file, frame_sec=0.0,
@@ -27137,10 +28296,10 @@ class VideoFilterFrame(ttk.LabelFrame):
                 pass
         # 内容=完整原始画面（pic_w×pic_h）；窗口=canvas_w×canvas_h（裁剪只缩窗口不缩内容）
         self._canvas_editor_dialog(input_file, canvas_w, canvas_h, pic_w, pic_h, crop_used,
-                                   node_src=node_src)
+                                   node_src=node_src, sar_source_file=sar_source_file)
 
     def _canvas_editor_dialog(self, input_file, canvas_w, canvas_h, pic_w, pic_h, crop_used=False,
-                              node_src=False):
+                              node_src=False, sar_source_file=None):
         """画布模式统一编辑器（Shotcut 式「位置、尺寸、旋转」）。
 
         关键区分（2026-08-30 用户拍板）：画布=窗口，内容=完整原始画面，二者独立——
@@ -27733,6 +28892,9 @@ class VideoFilterFrame(ttk.LabelFrame):
                     content_src_w=pic_w, content_src_h=pic_h,
                     main_video_file=None,
                     content_file=input_file,   # 把主视频内容帧画进矩形（沿用原始画布编辑器 ffmpeg 合成，无 PIL）
+                    # 🔴 2026-12-02：背景是 PPM（节点帧）时 SAR 探测会落空 ⇒ 显式给原始视频，
+                    #   勾「强制 SAR=1」后画布才能按显示比例竖（与右侧预览同口径）。
+                    sar_source_file=(sar_source_file if node_src else input_file),
                     # 按当前关键帧时间点取内容帧；⚠️ 节点语境的内容源是**静态图**
                     # （节点真实画面落成的临时 PPM），只有第 0 帧 ⇒ 一律按 0 秒取。
                     content_time=(0.0 if node_src else _t),
@@ -29297,6 +30459,7 @@ class VideoFilterFrame(ttk.LabelFrame):
             "scale_height": self.scale_height.get(),
             "scale_method": self.scale_method.get(),
             "scale_algorithm": self.scale_algorithm.get(),
+            "scale_setsar": self.scale_setsar.get(),
             "crop_enabled": self.crop_enabled.get(),
             "crop_left": self.crop_left.get(),
             "crop_top": self.crop_top.get(),
@@ -29366,6 +30529,7 @@ class VideoFilterFrame(ttk.LabelFrame):
         self.scale_height.set(settings.get("scale_height", ""))
         self.scale_method.set(settings.get("scale_method", "width"))
         self.scale_algorithm.set(settings.get("scale_algorithm", _("自动")) or _("自动"))
+        self.scale_setsar.set(settings.get("scale_setsar", "") or "")
         self.crop_enabled.set(settings.get("crop_enabled", False))
         self.crop_left.set(settings.get("crop_left", "0"))
         self.crop_top.set(settings.get("crop_top", "0"))
@@ -29653,6 +30817,12 @@ def _open_tw_position_editor_impl(app, tw, canvas_w, canvas_h, refresh_cb, paren
     _bg_file, _main_settings = _resolve_editor_bg(app, ctx_file, ctx_settings, scope=scope)
     _bg_filter = _main_bg_pre_filter(_main_settings) if _main_settings else None
 
+    # 2026-12-02：本窗口是否该提示「画布由精确缩放决定」——两个条件同时满足：
+    #   ① 该画布语境（转换页/队列任务/封装页主轨 settings）确实开了精确缩放；
+    #   ② 画布就是主视频渲染尺寸（封装页没另填 pad 尺寸；main_render_size=None=转换页）。
+    # 只有主视频当画布的窗口才有这条提示；子视频水印/画中画/画布模式/裁剪轨迹一律不传。
+    _exact_canvas_note = exact_canvas_note_of(_main_settings, canvas_w, canvas_h, main_render_size)
+
     # 2026-10-24：拖拽编辑器里把「其它启用条目」的真实文字也画出来（每条按各自颜色/
     # 字号/位置），当前条目仍可拖、其它条目作参考，方便对齐 / 避重叠 / 看颜色搭配。
     # 🔴 渲染口径（2026-10-24 修正「恒定向下偏移」）：兄弟条必须用与当前条**完全相同**的
@@ -29744,7 +30914,10 @@ def _open_tw_position_editor_impl(app, tw, canvas_w, canvas_h, refresh_cb, paren
         # 2026-10-05：框内渲染真实文字（不再是空参考框）；content_rgba=带 alpha 透明 PNG。
         content_file=_tw_preview_png, content_alpha=True, content_rgba=True,
         coord_box=True,
-        draw_diagonal=False)
+        draw_diagonal=False,
+        # 2026-12-02：文字水印画布 = 主视频渲染尺寸（转换页/封装页共用一个实现）
+        # ⇒ 精确缩放会换画布，开窗时给「已存绝对坐标不自动换算」的提示。
+        exact_canvas_note=_exact_canvas_note)
 
 
 # ---------------------------------------------------------------------------
@@ -31218,6 +32391,7 @@ class TextWatermarkDialog(tk.Toplevel):
             return
         mw, mh = 1280, 720
         _f = ""   # 2026-08-27：try 外初始化，供下方 main_video_file 透传（异常时回退空→纯黑）
+        _ms0 = None   # 2026-12-02：try 外初始化（精确缩放提示判据要用；异常回退=None 不提示）
         try:
             _f = ""
             # 上下文主视频优先（队列=task.input / 封装=merge_video或主轨）
@@ -31454,6 +32628,9 @@ class TextWatermarkDialog(tk.Toplevel):
             # 默认 draw_diagonal=True 会给矩形填 gray50 斜纹盖住内容 ⇒ 保持 False=仅描边。
             draw_diagonal=False,
             coord_box=True,
+            # 2026-12-02：本窗口画布=主视频渲染尺寸（文字水印叠加到主视频上）
+            #   ⇒ 精确缩放换画布时同样提示（与文字水印位置编辑器同源、同判据）。
+            exact_canvas_note=exact_canvas_note_of(_ms0, mw, mh),
             start_end=start_end)
         try:
             apply_xy(float(vx.get()), float(vy.get()))
@@ -31994,7 +33171,11 @@ class BlurFilterDialog(tk.Toplevel):
                         include_mask=False, chroma_settings=None)
                     if _blur:
                         _tail.append(_blur)
-            _tail.append(_pv_fit_scale(box_w, box_h))
+            try:
+                _sar = str(_app.get_current_settings().get("scale_setsar", "") or "")
+            except Exception:
+                _sar = ""
+            _tail.append(_pv_fit_scale(box_w, box_h, setsar=_sar))
             _cmd = None
             with suppress(Exception):
                 _cmd = _cb(t, ",".join(_tail))
@@ -32008,10 +33189,14 @@ class BlurFilterDialog(tk.Toplevel):
                     _cmd = _cb(0.0, ",".join(_tail))
             if _cmd:
                 return _cmd
+        try:
+            _sar = str(_app.get_current_settings().get("scale_setsar", "") or "")
+        except Exception:
+            _sar = ""
         return build_blur_preview_cmd(
             getattr(_app, "ffmpeg_cmd", None) or "ffmpeg", src, t,
             self._preview_settings() if mode == "proc" else None,
-            static_image=static, box_w=box_w, box_h=box_h)
+            static_image=static, box_w=box_w, box_h=box_h, setsar=_sar)
 
     def _preview_precheck(self, src, t, static):
         """delogo 区域自检 → (ok, 原因)。2026-10-06：用户报「delogo 首帧一直失败，只显示
@@ -37052,7 +38237,7 @@ class SimplePreviewer:
                 else:
                     self._selected_seg = idx
                     self.seg_lab.config(
-                        text=_('选中第 {0} 段：{1} → {2}，长 {3}:.3fs').format(idx+1, _format_preview_time(self._marks[idx][0]), _format_preview_time(self._marks[idx][1]), self._marks[idx][1]-self._marks[idx][0])
+                        text=_('选中第 {0} 段：{1} → {2}，长 {3:.3f}s').format(idx+1, _format_preview_time(self._marks[idx][0]), _format_preview_time(self._marks[idx][1]), self._marks[idx][1]-self._marks[idx][0])
 
 )
                 self._update_mark_buttons()
@@ -42322,7 +43507,11 @@ class LoopChromaFrame(ttk.LabelFrame):
                     if _mk:
                         _tail.append(_mk)          # 原样拼接，不做能力降级
                         _tail.append(build_mask_checker_underlay())
-                _tail.append(_pv_fit_scale(bw, bh))
+                try:
+                    _sar = str(_app.get_current_settings().get("scale_setsar", "") or "")
+                except Exception:
+                    _sar = ""
+                _tail.append(_pv_fit_scale(bw, bh, setsar=_sar))
                 _cmd = None
                 with suppress(Exception):
                     _cmd = _cb(t, ",".join(_tail))
@@ -42334,9 +43523,13 @@ class LoopChromaFrame(ttk.LabelFrame):
                         _cmd = _cb(0.0, ",".join(_tail))
                 if _cmd:
                     return _cmd
+            try:
+                _sar = str(_app.get_current_settings().get("scale_setsar", "") or "")
+            except Exception:
+                _sar = ""
             return build_mask_preview_cmd(
                 getattr(_app, "ffmpeg_cmd", None) or "ffmpeg", src, t,
-                _settings, static_image=static, box_w=bw, box_h=bh,
+                _settings, static_image=static, box_w=bw, box_h=bh, setsar=_sar,
                 # 🔴 2026-11-02：pre_filter **不再按 mode 分叉**（原写法 `if mode == "proc" else ""`）。
                 #   遮罩作用在 crop→rotate→scale **之后**（导出链链尾），所以「有无遮罩」的对照
                 #   必须建立在同一张裁剪后的帧上：proc = 几何 + 遮罩，orig = **只有几何**。
@@ -42981,6 +44174,7 @@ class OverlayPositionFrame(ttk.LabelFrame):
         _bg_file = ""            # 背景帧源（封装页=主视频轨道文件，转换页=input_file）
         _bg_offset = (0, 0)      # pad 时主视频内容偏移（背景帧按此摆放）
         _bg_render_size = None   # pad 时主视频实际渲染尺寸（画布含 pad 留黑）
+        _bg_settings = None      # 2026-12-02：画布语境主视频设置（精确缩放提示判据用）
         _src_from_merge = False   # ⚠️ 2026-08-27 修复：主视频画布设置的来源（封装页/转换页）
         try:
             # 2026-09-23 修正：OverlayPositionFrame 不只封装页用——edit_video_settings 还把
@@ -43040,6 +44234,7 @@ class OverlayPositionFrame(ttk.LabelFrame):
                             except Exception:
                                 pass
                         _bg_file = _mt.file_path
+                        _bg_settings = _mt.enc_settings
                 except Exception:
                     pass
                 if not _bg_file:
@@ -43060,6 +44255,7 @@ class OverlayPositionFrame(ttk.LabelFrame):
                                     else dict(self.ctx_main_settings))
                         else:
                             _ms0 = app.get_current_settings() if hasattr(app, "get_current_settings") else {}
+                        _bg_settings = _ms0
                         _rw0, _rh0 = app._main_render_size(_ms0 or {}, _mf)
                         if _rw0 and _rh0:
                             mw, mh = _rw0, _rh0
@@ -43453,6 +44649,10 @@ class OverlayPositionFrame(ttk.LabelFrame):
             coord_box=True,
             # 2026-10-18：落位参考框（开关关闭 / 无主视频 ⇒ None ⇒ 旧行为）。
             bg_ref_draw=_ref_draw,
+            # 2026-12-02：本窗口画布=主视频真画布（子视频水印叠加到主视频上）
+            #   ⇒ 精确缩放换画布时同样提示（与文字水印位置编辑器同源、同判据）。
+            #   封装页 pad 改写画布时 canvas≠_bg_render_size ⇒ 自动 False。
+            exact_canvas_note=exact_canvas_note_of(_bg_settings, mw, mh, _bg_render_size),
             start_end=start_end)
         try:
             apply_xy(float(vx.get()), float(vy.get()))
@@ -43799,7 +44999,11 @@ class OverlayPositionFrame(ttk.LabelFrame):
             if self.tile_inside_callback is not None:
                 self.tile_inside_callback()   # 同上：无轨宿主自述
             elif self.track_idx is not None:
-                self.app.merge_smart_tile_inside(self.track_idx, filt_frame=self.filt_frame)
+                # 2026-11-24：内平铺只取消「启用画布偏移」勾选（base 同源 bug），
+                # 宽高输入框保持用户上次填的值，不覆写。
+                self.app.merge_smart_tile_inside(
+                    self.track_idx, filt_frame=self.filt_frame,
+                    pad_enabled_var=self.pad_enabled)
             else:
                 messagebox.showinfo(_("提示"), _("无法获取主视频轨道索引"))
 
@@ -46696,6 +47900,11 @@ class FFmpegBatchGUI:
             "border_right": 0,
             "border_color": "#000000",
             "border_after_split": True,   # True=边框在 split 之后（网格外框）；False=split 之前（每格带框）
+            # 按目标比例扩画布（2026-11-30，与 _merge_end_handling 同构）
+            "aspect_pad_enabled": False,
+            "aspect_pad_w": 9,
+            "aspect_pad_h": 16,
+            "aspect_pad_color": "#000000",
         }
         # 多文字水印列表（2026-08-26）：每项为 text_watermark 同构 dict。空列表 → 用单条
         self.text_watermark_items = []
@@ -51910,6 +53119,9 @@ class FFmpegBatchGUI:
           · 列表轨迹：航点端点的并集（含 z(t) 缩放）—— 紧凑而精确；
           · 预制四模式：`build_move_xy_expr` 把它们夹在画布内 ⇒ 包络≈整幅主画布。
         用户已确认「包装盒变成整个原始主画布问题不大」（真实帧 + 放开边界仍可自由摆）。
+        🔴 2026-11-23 用户实测修正：包络生效时**不再与静态矩形取并集**（旧写法并了）——
+           静态在右下、轨迹起终点都在左上时，静态全程不生效，却把盒子撑成整幅画布，
+           父行位置编辑器里看到的盒子尺寸跟着虚胖。详见下方调用点注释。
         🔴 2026-10-18（解耦）：全时段包络现在对**所有成员**（含组内主）一视同仁 ——
            组内主的位移轨迹同样只作用它自己，包装盒必须装得下它的运动范围。
         """
@@ -51933,13 +53145,17 @@ class FFmpegBatchGUI:
         _rect = (float(_x) - _offx, float(_y) - _offy, float(_sw), float(_sh))
         _env = self._group_member_motion_rect(
             sub_settings, canvas, (_sw, _sh), (_offx, _offy), _x, _y)
-        if _env is None:
-            return _rect
-        _u = _blend_rect_union([(_rect[0], _rect[1], _rect[0] + _rect[2], _rect[1] + _rect[3]),
-                                (_env[0], _env[1], _env[0] + _env[2], _env[1] + _env[3])])
-        if _u is None:
-            return _rect
-        return (_u[0], _u[1], _u[2] - _u[0], _u[3] - _u[1])
+        # 🔴 2026-11-23 用户实测（父行盒子被静态右下撑成整幅）：**有生效轨迹 ⇒ 静态落位
+        #    全程不参与**，包络就是唯一占位，不许再与 `_rect` 取并集。
+        #    依据 `_pip_overlay_xy`：`move_mode == "waypoints"` 且 `wp_res` 有效时 x/y 被
+        #    **整体替换**成航点值（`x, y = wp_res[0], wp_res[1]`，静态 overlay_x/y 一个字都
+        #    不进表达式）；预制四模式走 `build_move_xy_expr`，其**起点就是静态位置**，包络
+        #    天然含它。两种情况下静态矩形并进去只会把盒子撑到它从未出现的位置。
+        #    边界：航点全隐藏 / 解析失败 ⇒ `_group_member_motion_rect` 返回 None ⇒ 落回
+        #    `_rect`，与表达式回退静态的行为一致。
+        if _env is not None:
+            return _env
+        return _rect
 
     def _group_member_motion_rect(self, settings, canvas, box_wh, off_xy, base_x, base_y):
         """组内子**位移轨迹的全时段占位外接矩形** (x, y, w, h)（真主画布坐标）；无轨迹 → None。
@@ -56274,22 +57490,24 @@ class FFmpegBatchGUI:
         only_audio 与 GIF 不注入（末端处理是视频语义）。注入失败仅日志提示，不阻塞转码。"""
         cmd_list = self._generate_ffmpeg_command_core(input_path, output_path, settings, task, preview)
         # 2026-08-29（方向B/C）：时间线换算摘要 + 截取终点越界警告。
-        # 仅转换命令触发（预览 settings 已禁用 trim → _ts0=0 不打印，te=None 不校验）。
+        # 🔴 2026-11-24：只在实际执行时打——命令预览每敲一键/每改一项就重跑一次构建，
+        # 而预览的 settings 里 trim_enabled 照样是 True（旧注释「预览已禁用 trim」不成立），
+        # 结果用户只在截取框填个数就被同一条提示刷屏多次。摘要走 `_log_once` 按结论去重，
+        # 越界警告整体让 preview 短路（模态弹窗更不能跟着预览刷）。
         try:
             _ts0, _sp0 = _main_trim_speed(self, override_settings=settings)
-            if _ts0 > 0 or _sp0 != 1.0:
-                self._append_info_ui(
-                    _('[时间线] 主视频已截取(起点 {0}:.3fs)/变速(×{1}:g)：子功能时间按原始时间填、已自动换算输出时间线（st_out=(st−{2}:.3f)/{3}:g）').format(_ts0, _sp0, _ts0, _sp0)
-
-)
-            self._warn_sub_times_oob(settings)
+            if not preview and (_ts0 > 0 or _sp0 != 1.0):
+                self._log_once(
+                    "timeline:trim_speed",
+                    _('[时间线] 主视频已截取(起点 {0:.3f}s)/变速(×{1:g})：子功能时间按原始时间填、已自动换算输出时间线（st_out=(st−{2:.3f})/{3:g}）').format(_ts0, _sp0, _ts0, _sp0))
+            self._warn_sub_times_oob(settings, preview=preview)
         except Exception:
             pass
         try:
             eh = settings.get("end_handling") or {}
             if eh and not settings.get("only_audio", False) and settings.get("encoder") != "gif":
                 if (eh.get("split_enabled", False) or eh.get("concat_enabled", False)
-                        or eh.get("border_enabled", False)):
+                        or eh.get("border_enabled", False) or eh.get("aspect_pad_enabled", False)):
                     mw, mh, fps, dur = self._probe_end_handling_dims(input_path, settings)
                     cmd_list = self._apply_end_handling_cmd(cmd_list, eh, mw, mh, fps, dur)
         except Exception as e:
@@ -56303,12 +57521,16 @@ class FFmpegBatchGUI:
             pass
         return cmd_list
 
-    def _warn_sub_times_oob(self, settings):
+    def _warn_sub_times_oob(self, settings, preview=False):
         """2026-08-29（方向C）：主视频截取终点参与换算 → 子功能时间越界警告。
 
         子功能时间（简易位置/文字水印/图片水印+轨迹）按输出时间线换算后的结束点
         若超出成片总时长 ((trim_end−trim_start)/speed)，对应内容会在片尾被截掉。
-        命中时信息区 + 弹窗一次；无 trim_end 或未截取/变速时静默返回。"""
+        命中时信息区 + 弹窗一次；无 trim_end 或未截取/变速时静默返回。
+        🔴 2026-11-24：preview=True（命令预览）整体短路——勾选/填写截取数值时预览会
+        连续重跑，模态弹窗跟着弹会打断输入；只在真正执行转换的命令构建里检查。"""
+        if preview:
+            return
         try:
             ts, te, sp = _main_trim_range(self, override_settings=settings)
             if te is None or sp <= 0:
@@ -56842,8 +58064,12 @@ class FFmpegBatchGUI:
                 # 仅音频：视频已 -vn，只映射音频
                 cmd_list.extend(["-map", "0:a?" if atm == "first" else "0:a"])
             elif used_filter_complex:
-                # 视频已由上方 -filter_complex 显式映射，这里只补音频（字幕已在视频段映射）
-                cmd_list.extend(["-map", "0:a?" if atm == "first" else "0:a"])
+                # 2026-11-27 修复（双音轨）：视频段（:56858-56861 / :56869-56872）挂
+                # `-map "[v_x]"` 时已经把 `-map 0:a?` + `-map 0:s?` 一起写过了，
+                # 这里再补一次就成了「同一条 -map 写两遍」。ffmpeg 的 -map 不去重：
+                # 实测 `-map 0:a? … -map 0:a?` 输出两条同源音轨（画布/旋转水印这类走
+                # 复杂图时必现）。故此处零动作。
+                pass
             else:
                 # 普通路径：任何显式 -map 都会关闭自动映射，需把视频/字幕也显式映射
                 if atm == "first":
@@ -58045,6 +59271,15 @@ class FFmpegBatchGUI:
                                                      #   delogo 轨迹航点坐标专用（x/y 必须恒 ≥1 且整框在帧内，
                                                      #   放开边界会放出 0/负数 ⇒ ffmpeg delogo 报「区域出画」）。
                                                      #   True=全部既有调用点逐字节不变（条件调用）。
+                                sar_source_file=None,  # 2026-12-02：SAR 判据的探测源。None=用 bg_file（旧行为）。
+                                                     #   节点语境背景帧是落盘的 PPM（无 SAR 元数据）⇒ 画布模式
+                                                     #   位置编辑器须显式传**原始视频**，勾开关后才能按显示比例竖。
+                                exact_canvas_note=False,  # 2026-12-02：画布是否就是「主视频精确缩放后的尺寸」。
+                                                     #   🔴 只有主视频充当画布的窗口才传 True：文字水印位置
+                                                     #   （转换页/封装页）、主视频位置编辑器（pad）。其余
+                                                     #   （画布模式=节点画布 / 裁剪轨迹=源帧 / 子视频水印·画中画
+                                                     #   =子视频自身尺寸 / 命令编辑器=节点画布）传 False ——
+                                                     #   它们的画布不随主视频精确缩放变，提示会误导。
         ):
         """
         通用叠加/偏移可视化编辑器（核心重构函数）
@@ -58151,33 +59386,43 @@ class FFmpegBatchGUI:
         # ---- 主视频背景帧（可选）状态 ----
         bg_file = main_video_file
 
-        # ---- SAR（非方形像素）显示拉伸（2026-09-07）：HandBrake crop 等会写 SAR
-        # 保住源显示比例，播放器把编码 1080x1080 拉成 1080x1920 显示。坐标空间仍是
-        # 画布编码像素；预览按播放显示比例拉伸，to_canvas/to_real 拆 x/y 双因子反算。
-        # 正常文件（SAR=1:1 或读取失败）_sar_pair=None，一切与旧逻辑完全一致。----
+        # ---- SAR（非方形像素）显示拉伸：2026-12-02 起**收口到手动开关** ----
+        # 判据唯一出处 = sar_display_pair()：不勾 scale_setsar ⇒ 不拉；勾了但精确缩放
+        # exact ⇒ 不叠（精确尺寸为准）。旧的「探到 SAR 就无条件自动拉」已作废——那正是
+        # 「文字水印不勾 SAR 就已经竖 / 叠加精确缩放变超级竖条」的根因。
+        # 探测源默认 bg_file；节点语境背景帧是 PPM（无 SAR）时由调用方传 sar_source_file。
+        # 坐标空间仍是画布编码像素；预览按播放显示比例拉伸，to_canvas/to_real 拆 x/y
+        # 双因子反算回编码网格。正常文件（SAR=1:1 / 读取失败）_sar_pair=None，零影响。
         _sar_pair = None
         _sar_note = ""
-        if bg_file and os.path.exists(bg_file):
-            try:
-                _sar_pair = get_video_pixel_aspect(app.ffprobe_cmd, bg_file)
-            except Exception:
-                _sar_pair = None
-            # 主视频链含 90°/270° 旋转（transpose）时画面坐标轴已转，拉伸轴随之交换
-            # （画布是旋转后空间；不交换则竖拉/横拉方向与播放器相反——实测 transpose
-            # 会交换 SAR 而 crop 保留，见 _sar_effective_after_prefilter）
-            _sar_pair = _sar_effective_after_prefilter(_sar_pair, bg_pre_filter)
-            if _sar_pair is not None:
-                _sn, _sd = _sar_pair
-                _sar_note = _(' (SAR {0}:{1} 拉伸预览)').format(_sn, _sd)
+        try:
+            _sar_settings = app.get_current_settings() if hasattr(app, "get_current_settings") else {}
+        except Exception:
+            _sar_settings = {}
+        _sar_pair = sar_display_pair(
+            app, _sar_settings, (sar_source_file or bg_file), bg_pre_filter)
+        if _sar_pair is not None:
+            _sn, _sd = _sar_pair
+            _sar_note = _(' (SAR {0}:{1} 拉伸预览)').format(_sn, _sd)
+        # ---- 精确缩放 ⇒ 画布换了个尺寸（2026-12-02 用户确认要「提示」不要静默迁移）----
+        # 画布由 compute_rendered_size 的 exact 分支给出（如 1080x1080 → 1080x1920），
+        # 已存条目的**绝对像素**坐标不会跟着按比例重算（只有 W-w-10 / H-h-10 这类表达式
+        # 自动跟随）。这里只提示一行、绝不改已保存的数据：静默迁移不可撤销，且用户要求
+        # 手动控制（要迁移就是「重新拖一次」或改用表达式）。
+        _exact_note = ""
+        if exact_canvas_note:
+            _exact_note = _(' (画布 {0}x{1} 由精确缩放决定)').format(canvas_w, canvas_h)
+            if hasattr(app, "_append_info_ui"):
+                with suppress(Exception):
+                    app._append_info_ui(
+                        _("[位置编辑器] 画布 = 精确缩放 {0}x{1}（不再是源编码尺寸）；"
+                          "已存条目的绝对像素坐标不会自动换算 —— 按旧画布拖过的请重新拖一次，"
+                          "或把坐标写成 W-w-10 / H-h-10 这类表达式（自动跟随画布）。").format(
+                            canvas_w, canvas_h))
 
         def _sar_stretch(cw, ch):
-            """画布编码尺寸 → 播放显示几何（SAR 拉伸；方形像素原样返回）"""
-            if not _sar_pair:
-                return cw, ch
-            _sn, _sd = _sar_pair
-            if _sd > _sn:
-                return cw, max(1, int(round(ch * _sd / _sn)))
-            return max(1, int(round(cw * _sn / _sd))), ch
+            """画布编码尺寸 → 播放显示几何；算法唯一出处 = 模块级 sar_display_size。"""
+            return sar_display_size(cw, ch, _sar_pair)
 
         _sar_fw, _sar_fh = _sar_stretch(canvas_w, canvas_h)
         # allow_upscale=True（遮罩）：画布小于显示区时放大显示（解除 1.0 钳制）——
@@ -58221,7 +59466,7 @@ class FFmpegBatchGUI:
         bg_thread = [None]
 
         win = tk.Toplevel(parent)
-        win.title(title + _sar_note)
+        win.title(title + _sar_note + _exact_note)
         win.transient(parent)
         win.grab_set()
         win.withdraw()
@@ -60642,7 +61887,12 @@ class FFmpegBatchGUI:
             rect_color='deepskyblue',      # 蓝色
             rect_label=_('主视频'),
             min_visible_pixels=10,
-            show_nudge=False   # 封装页主视频位置编辑器：虚拟画布，无微调按钮
+            show_nudge=False,  # 封装页主视频位置编辑器：虚拟画布，无微调按钮
+            # 2026-12-02：只有「画布就是主视频渲染尺寸 + 主轨开了精确缩放」时才提示；
+            # 用户显式填了 pad 尺寸（画布≠主视频尺寸）时主视频精确缩放不以它为准，
+            # 提示会是错的 ⇒ 用实际相等关系判定，不按窗口类型一刀切。
+            exact_canvas_note=exact_canvas_note_of(track.enc_settings, canvas_w, canvas_h,
+                                                   (main_render_w, main_render_h))
         )
 
     # ---------- 水印位置可视化编辑器 ----------
@@ -60715,8 +61965,13 @@ class FFmpegBatchGUI:
                                                             # 漏了这个形参 ⇒ 一点「坐标」必抛 TypeError：
                                                             # unexpected keyword argument 'content_pre_filter'。
                                                             # ⚠️ 仍放签名最末（旧的按位置传参不受影响）。
-                                  show_free_layout=True):   # 2026-11-18：透传 _generic_overlay_editor 同名参数；
+                                  show_free_layout=True,   # 2026-11-18：透传 _generic_overlay_editor 同名参数；
                                                             # False=右栏不创建「放开边界」勾选框（delogo 航点专用）。
+                                  exact_canvas_note=False):  # 2026-12-02：透传「画布由精确缩放决定」提示。
+                                                            # 只有主视频充当画布的窗口传 True/判定值
+                                                            # （子视频水印位置/文字水印航点/子视频水印航点）；
+                                                            # 遮罩可视化选区、遮罩轨迹坐标（画布=子视频盒）不传。
+                                                            # ⚠️ 仍放签名最末（旧的按位置传参不受影响）。
         """
         水印可视化编辑器，支持回写位置和缩放尺寸，以及更新水印字典和滤镜框架。
         free_layout=True 时放开边界（子视频可拖出画布、可比主视频大）。
@@ -60891,7 +62146,9 @@ class FFmpegBatchGUI:
                                      # 2026-11-02：内容帧预处理（子视频「拼接」网格）——与普通位置编辑器
                                      #   `open_visual_overlay_editor` 同口径，同样交给 _generic_overlay_editor
                                      #   与 crop / 遮罩合成一条链；None=旧调用逐字节不变。
-                                     content_pre_filter=content_pre_filter)
+                                     content_pre_filter=content_pre_filter,
+                                     # 2026-12-02：画布=主视频渲染尺寸的窗口才提示精确缩放换画布
+                                     exact_canvas_note=exact_canvas_note)
 
     # ---------- 从视频位置可视化编辑器 ----------
     def _merge_group_base_track(self, track, enabled_videos=None):
@@ -61550,7 +62807,15 @@ class FFmpegBatchGUI:
             # 组盒模式（_gc_png）内容已是「组内合成图」、不是本轨的画面 ⇒ 不接。
             content_mask_settings=(None if _gc_png else _mask_src),
             coord_box=True,     # 子视频/画中画位置编辑器：四格坐标（含 复制/粘贴）
-            draw_diagonal=False)
+            draw_diagonal=False,
+            # 2026-12-02：本窗口画布 = 主画布（落位域），与文字水印位置编辑器**同源**
+            #   ⇒ 精确缩放换画布时同样提示「已存绝对坐标不自动换算」。
+            #   设置取画布语境主视频：正在编辑主视频那条轨（main_track is track）时用活控件
+            #   值（_content_settings），子视频语境用快照（主视频没有未保存改动）。
+            #   pad 改写画布 ⇒ canvas ≠ main_render_size ⇒ 自动 False（不提示）。
+            exact_canvas_note=exact_canvas_note_of(
+                (_content_settings if main_track is track else main_track.enc_settings),
+                canvas_w, canvas_h, main_render_size))
 
     # ---------- 预设管理 ----------
     def load_preset_list(self):
@@ -61858,7 +63123,8 @@ class FFmpegBatchGUI:
             task = self.tasks[int(item)]
         except (TypeError, ValueError, IndexError):
             return
-        self._show_spectrum_dialog(getattr(task, "input", ""))
+        self._show_spectrum_dialog(getattr(task, "input", ""),
+                                   getattr(task, "settings", None))
 
     def _show_selected_task_media_info(self):
         """工具栏「预览选中任务」按钮右键：查看当前选中任务的媒体信息。"""
@@ -64582,6 +65848,11 @@ class FFmpegBatchGUI:
             "border_right": 0,
             "border_color": "#000000",
             "border_after_split": True,   # True=边框在 split 之后（网格外框）；False=split 之前（每格带框）
+            # 按目标比例扩画布（2026-11-30）：内容不缩放，画布按 W:H 撑开，链尾最外层
+            "aspect_pad_enabled": False,
+            "aspect_pad_w": 9,            # 目标宽高比（整数），如 9:20 / 16:9
+            "aspect_pad_h": 16,
+            "aspect_pad_color": "#000000",
         }
 
 
@@ -65018,6 +66289,86 @@ class FFmpegBatchGUI:
                 "• 纯 copy 编码会自动切换重编码（滤镜必须）"),
                 wraplength=400)
 
+        # ---------- 功能5：按目标比例扩画布（2026-11-30） ----------
+        # 与「边框」是两段独立的 pad：边框在 inner（像素外扩），扩画布在最外（按 W:H 撑开、内容不缩放）。
+        # 用户场景：白色边框之后，再 pad 其他颜色的画布；两段颜色各管各的、互不覆盖。
+        f5 = ttk.LabelFrame(left_col, text=_("按比例扩画布（内容不缩放）"), padding="6")
+        f5.pack(fill=tk.X, padx=10, pady=4)
+        aspect_on = tk.BooleanVar(value=bool(eh.get("aspect_pad_enabled", False)))
+        aspect_cb = ttk.Checkbutton(f5, text=_("启用：按目标宽高比扩展画布，原画面居中不缩放"),
+                                    variable=aspect_on)
+        aspect_cb.pack(anchor=tk.W)
+
+        def _apply_preset(_idx=None):
+            _pick = aspect_preset_var.get()
+            _vals = ASPECT_PRESETS_VALUES.get(_pick)
+            if _vals:
+                aspect_w_var.set(_vals[0])
+                aspect_h_var.set(_vals[1])
+
+        # 常用比例下拉 + 目标宽高框（D1）：同一行，选预设自动填框，框可再手动改
+        pr = ttk.Frame(f5)
+        pr.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(pr, text=_("常用比例:")).pack(side=tk.LEFT)
+        _cur_ar = (max(1, int(eh.get("aspect_pad_w", 9) or 9)), max(1, int(eh.get("aspect_pad_h", 16) or 16)))
+        _preset_init = next((_k for _k, _v in ASPECT_PRESETS_VALUES.items() if _v == _cur_ar), "自定义")
+        aspect_preset_var = tk.StringVar(value=_preset_init)
+        aspect_preset = ttk.Combobox(pr, textvariable=aspect_preset_var, state="readonly", width=16,
+                                     values=tuple(ASPECT_PRESETS_VALUES.keys()))
+        aspect_preset.pack(side=tk.LEFT, padx=(2, 12))
+        aspect_preset.bind("<<ComboboxSelected>>", _apply_preset)
+        ttk.Label(pr, text=_("目标宽:高 =")).pack(side=tk.LEFT)
+        aspect_w_var = tk.IntVar(value=max(1, int(eh.get("aspect_pad_w", 9) or 9)))
+        aspect_h_var = tk.IntVar(value=max(1, int(eh.get("aspect_pad_h", 16) or 16)))
+        ttk.Spinbox(pr, from_=1, to=9999, width=6, textvariable=aspect_w_var).pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(pr, text=":").pack(side=tk.LEFT)
+        ttk.Spinbox(pr, from_=1, to=9999, width=6, textvariable=aspect_h_var).pack(side=tk.LEFT, padx=2)
+
+        def _swap_aspect():
+            # 与缩放行 _swap_width_height 同款：交换宽高；再同步下拉（交换后命中预设则显示，否则「自定义」）
+            _w, _h = aspect_w_var.get(), aspect_h_var.get()
+            aspect_w_var.set(_h)
+            aspect_h_var.set(_w)
+            aspect_preset_var.set(next((_k for _k, _v in ASPECT_PRESETS_VALUES.items() if _v == (_h, _w)), "自定义"))
+
+        # ⇄ 同缩放行最右侧按钮（text="⇄", width=3）；左键交换目标宽高
+        aspect_swap_btn = ttk.Button(pr, text="⇄", command=_swap_aspect, width=3)
+        aspect_swap_btn.pack(side=tk.LEFT, padx=2)
+        ToolTip(aspect_swap_btn, _("交换目标宽高比例（如 9:20 → 20:9）；同步更新「常用比例」下拉。"),
+                wraplength=600)
+
+        # 画布颜色（独立键，默认黑；与边框颜色分开）——复用边框组的颜色控件模式
+        ac = ttk.Frame(f5)
+        ac.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(ac, text=_("画布颜色:")).pack(side=tk.LEFT)
+        aspect_color_var = tk.StringVar(value=eh.get("aspect_pad_color", "#000000") or "#000000")
+        _aspect_swatch = tk.Label(ac, width=3, relief=tk.SUNKEN,
+                                  bg=aspect_color_var.get() if _valid_hex_color(aspect_color_var.get()) else "#000000")
+        _aspect_swatch.pack(side=tk.LEFT, padx=(4, 4))
+
+        def _pick_aspect_color():
+            from tkinter.colorchooser import askcolor
+            _rgb, _hex = askcolor(
+                color=aspect_color_var.get() if _valid_hex_color(aspect_color_var.get()) else "#000000",
+                title=_("选择画布颜色"), parent=win)
+            if _hex:
+                aspect_color_var.set(_hex)
+                _aspect_swatch.config(bg=_hex)
+
+        ttk.Button(ac, text=_("自定义…"), command=_pick_aspect_color, width=10).pack(side=tk.LEFT)
+        ttk.Entry(ac, textvariable=aspect_color_var, width=10).pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(ac, text=_("(#RRGGBB 或颜色名)"), foreground="gray").pack(side=tk.LEFT)
+        # ToolTip 挂到启用按钮（用户 19:59 要求：挂整个功能块不好看到）
+        ToolTip(aspect_cb,
+                _("按目标宽高比扩展画布：原画面不缩放、居中，多出的区域填「画布颜色」。\n"
+                "• 只填比例（如 9:20），像素尺寸运行时按前一段实际尺寸自动算，无需人工计算。\n"
+                "• 常用比例下拉选预设会自动填「目标宽:高」两个框；也可手动改框。\n"
+                "• 原画面比目标更高/窄 → 保持宽、上下扩；更宽/扁 → 保持高、左右扩。\n"
+                "• 偶数化向上取偶（yuv420p 要求），奇数尺寸源也安全。\n"
+                "• 与「边框」共存、顺序固定：split → 边框 → 扩画布，两个颜色互不覆盖。\n"
+                "• 画布颜色默认黑色，可自定义（#RRGGBB 或颜色名）。"),
+                wraplength=600)
+
         # ---------- 功能4：串行合并参数归一（2026-09-13 新增，仅封装页 + 串行合并模式显示） ----------
         # 控制 concat 的「统一规格」参数写在哪里：逐段写（历史）vs concat 之后写一次（精简）。
         # 新路径默认关闭，与历史路径共存观察。落位规则见 build_concat_norm_plan。
@@ -65075,6 +66426,10 @@ class FFmpegBatchGUI:
                     "border_right": max(0, int(right_var.get() or 0)),
                     "border_color": (border_color_var.get() or "").strip() or "#000000",
                     "border_after_split": (border_pos_var.get() != _("split 之前（每格带框）")),
+                    "aspect_pad_enabled": bool(aspect_on.get()),
+                    "aspect_pad_w": max(1, int(aspect_w_var.get() or 1)),
+                    "aspect_pad_h": max(1, int(aspect_h_var.get() or 1)),
+                    "aspect_pad_color": (aspect_color_var.get() or "").strip() or "#000000",
                 }
             except (ValueError, TypeError):
                 _eh = {}
@@ -65088,10 +66443,14 @@ class FFmpegBatchGUI:
                     _ccmd = self._pv_end_composite_cmd(_eh, t, box_w, box_h)
                     if _ccmd:
                         return _ccmd
+            try:
+                _sar = str(self.get_current_settings().get("scale_setsar", "") or "")
+            except Exception:
+                _sar = ""
             return build_end_preview_cmd(
                 getattr(self, "ffmpeg_cmd", None) or "ffmpeg", src, t,
                 end_settings=_eh, base_settings=_bs, static_image=static,
-                box_w=box_w, box_h=box_h)
+                box_w=box_w, box_h=box_h, setsar=_sar)
 
         def _pv_status_extra(t, static):
             if concat_on.get():
@@ -65123,7 +66482,8 @@ class FFmpegBatchGUI:
 
             for _v in (split_on, rows_var, cols_var, concat_on,
                        border_on, top_var, bottom_var, left_var, right_var,
-                       border_color_var, border_pos_var):
+                       border_color_var, border_pos_var,
+                       aspect_on, aspect_w_var, aspect_h_var, aspect_color_var):
                 with suppress(Exception):
                     _v.trace_add("write", _pv_kick)
 
@@ -65163,6 +66523,12 @@ class FFmpegBatchGUI:
             _bc = border_color_var.get().strip()
             eh["border_color"] = _bc if _bc else "#000000"
             eh["border_after_split"] = (border_pos_var.get() != _("split 之前（每格带框）"))
+            # 按目标比例扩画布（D1-D3）
+            eh["aspect_pad_enabled"] = bool(aspect_on.get())
+            eh["aspect_pad_w"] = max(1, int(aspect_w_var.get() or 1))
+            eh["aspect_pad_h"] = max(1, int(aspect_h_var.get() or 1))
+            _ac = aspect_color_var.get().strip()
+            eh["aspect_pad_color"] = _ac if _ac else "#000000"
             win.destroy()
             if on_apply is not None:
                 on_apply()
@@ -65195,7 +66561,7 @@ class FFmpegBatchGUI:
         """末端处理统一注入（封装页入口）。解析主轨道尺寸/帧率/时长后调通用 _apply_end_handling_cmd。"""
         eh = self._merge_end_handling
         if not (eh.get("split_enabled", False) or eh.get("concat_enabled", False)
-                or eh.get("border_enabled", False)):
+                or eh.get("border_enabled", False) or eh.get("aspect_pad_enabled", False)):
             return cmd_list
         main_track = None
         for t in enabled_tracks:
@@ -65278,7 +66644,10 @@ class FFmpegBatchGUI:
         b_left = max(0, int(eh.get("border_left", 0) or 0))
         b_right = max(0, int(eh.get("border_right", 0) or 0))
         border_effective = border_on and (b_top + b_bottom + b_left + b_right) > 0
-        if not split_on and not concat_on and not border_effective:
+        # 按目标比例扩画布（2026-11-30）：运行时 iw/ih 算画布，内容不缩放；链尾最外层（在 border 之后）。
+        _aspect_frag = build_aspect_pad_frag(eh)
+        aspect_on = bool(_aspect_frag)
+        if not split_on and not concat_on and not border_effective and not aspect_on:
             return cmd_list
         split_rows = max(1, int(eh.get("split_rows", 1) or 1))
         split_cols = max(1, int(eh.get("split_cols", 1) or 1))
@@ -65292,7 +66661,7 @@ class FFmpegBatchGUI:
             split_on = False
         if concat_on and (not concat_path or not os.path.isfile(concat_path)):
             concat_on = False
-        if not split_on and not concat_on and not border_effective:
+        if not split_on and not concat_on and not border_effective and not aspect_on:
             return cmd_list
 
         # ---- 解析 cmd_list：-filter_complex / -vf / 视频 -map / 输入计数 / copy 标记 ----
@@ -65329,9 +66698,13 @@ class FFmpegBatchGUI:
         # before 仅 split 启用时生效（concat 场景保持 after——边框应包住追加段，split/concat 已互斥）。
         border_after_split = bool(eh.get("border_after_split", True))
         _border_before = border_effective and split_on and (not border_after_split)
-        # 边框在链尾最外层：split/concat 输出标签在边框生效（after）时改 [v_end_pre]，最后 pad → [v_end_out]
-        mid_out = "[v_end_pre]" if (border_effective and not _border_before) else "[v_end_out]"
-        # pad 片段（iw/ih 表达式，与预览共用 build_preview_border_frag；#RRGGBB→0xRRGGBB/颜色名/trunc 偶数化）
+        # 链尾标签（2026-11-30 扩画布加入）：最终输出恒为 [v_end_out]（注入侧 -map 指向它）。
+        # 未启用扩画布 → 全部保持原标签（零回归）：边框 after 时前面段出 [v_end_pre]、边框出 [v_end_out]。
+        # 启用扩画布 → 倒数第二段（边框/前面段）出 [v_end_pre2]，再扩画布 → [v_end_out]。
+        # 顺序恒为 split → border → 扩画布。
+        _last_out = "[v_end_pre2]" if aspect_on else "[v_end_out]"
+        mid_out = "[v_end_pre]" if (border_effective and not _border_before) else _last_out
+        # pad 片段（iw/ih 表达式，与预览共用 build_preview_border_frag；颜色经 ffmpeg_pad_color/trunc 偶数化）
         _pad_frag = build_preview_border_frag(eh) if border_effective else ""
         if split_on:
             if _border_before:
@@ -65340,10 +66713,10 @@ class FFmpegBatchGUI:
                 # 旧做法是「先给整段视频统一 pad 一圈再切网格」，导致格间边框背靠背 = 外围的 2 倍。
                 # 每格视频内容尺寸不变（不缩放、不裁切）。细节见 build_split_gap_pad_plan。
                 end_parts.append(build_end_split_filters(
-                    split_rows, split_cols, in_label=cur_label, out_label="[v_end_out]",
+                    split_rows, split_cols, in_label=cur_label, out_label=_last_out,
                     border={"left": b_left, "right": b_right, "top": b_top, "bottom": b_bottom,
                             "color": (eh.get("border_color", "") or "#000000")}))
-                cur_label = "[v_end_out]"
+                cur_label = _last_out
             else:
                 end_parts.append(build_end_split_filters(split_rows, split_cols,
                                                          in_label=cur_label, out_label=mid_out))
@@ -65366,7 +66739,12 @@ class FFmpegBatchGUI:
             extra_in = []
         if border_effective and not _border_before:
             # pad 画布外扩（HandBrake Pad 同款）：输出 = iw+L+R : ih+T+B，内容偏移 (L,T)，填 border_color
-            end_parts.append(f"{cur_label}{_pad_frag}[v_end_out]")
+            end_parts.append(f"{cur_label}{_pad_frag}{_last_out}")
+            cur_label = _last_out
+        if aspect_on:
+            # 按目标比例扩画布，链尾最外层（在 split/border/concat 全部之后）。
+            # 输入标签：无前面段时 cur_label 仍是 [v_end_in]（注入时替换为实际源标签），否则是 _last_out。
+            end_parts.append(f"{cur_label}{_aspect_frag}[v_end_out]")
         end_frag = ";".join(end_parts)
 
         # ---- 注入（三种形态） ----
@@ -65579,7 +66957,7 @@ class FFmpegBatchGUI:
         menu.add_command(label=_("预览轨道"), command=self.merge_preview_selected)
         menu.add_command(label=_("预览轨道（快照 - 画中画合成）"), command=lambda: self.merge_preview_selected(with_snapshot=True))
         menu.add_command(label=_("查看媒体信息"), command=self._merge_media_info_selected)
-        menu.add_command(label=_("查看频谱（整段音频）"), command=self._merge_spectrum_selected)
+        menu.add_command(label=_("查看频谱"), command=self._merge_spectrum_selected)
         # 实时预览（简易时间引擎）：同一张合成图改走内置时间预览窗口（ffmpeg 管道，不依赖 mpv，
         # 但画面小、性能有限，子视频多 / 滤镜重时同样可能卡顿；外部播放器（mpv/ffplay）性能通常更好）
         # —— 按当前模式自动选图：串行合并图 / 画中画图 / 单轨合成图。
@@ -66607,7 +67985,7 @@ class FFmpegBatchGUI:
                 _res = {"changed": False}
                 with self.SafeToplevel(self.root) as _w:
                     _w.title(_("效果顺序 · %s") % node_label_friendly(_lab))
-                    center_window(_w, 680, 540)
+                    center_window(_w, 760, 540)
                     _w.transient(self.root)
                     _f = ttk.Frame(_w, padding="10")
                     _f.pack(fill=tk.BOTH, expand=True)
@@ -66773,7 +68151,7 @@ class FFmpegBatchGUI:
                     ttk.Button(_bb, text=_("编辑…"), command=_edit).pack(side=tk.LEFT, padx=3)
                     ttk.Button(_bb, text=_("复制命令"), command=_copy_cmd).pack(side=tk.LEFT, padx=3)
                     ttk.Button(_bb, text=_("删除"), command=_del).pack(side=tk.LEFT, padx=3)
-                    ttk.Button(_bb, text=_("关闭"), command=_w.destroy).pack(side=tk.RIGHT, padx=3)
+                    ttk.Button(_bb, text=_("关闭"), command=_w.destroy).pack(side=tk.LEFT, padx=3)
                     _w.wait_window()
                 if not _res["changed"]:
                     return
@@ -68543,10 +69921,18 @@ class FFmpegBatchGUI:
         self._append_info_ui(_('✅ 智能平铺完成（{0}优先）：画布 {1}x{2}，总视频 {3} 个').format(direction_str, canvas_w, canvas_h, n))
         messagebox.showinfo(_("成功"), _('智能平铺完成\n方向: {0}优先\n画布: {1}×{2}\n总视频数: {3}').format(direction_str, canvas_w, canvas_h, n))
 
-    def merge_smart_tile_inside(self, main_track_idx, filt_frame=None):
+    def merge_smart_tile_inside(self, main_track_idx, filt_frame=None,
+                                pad_enabled_var=None):
         """主视频内平铺：主视频铺底不动（不新增 pad 画布），子视频在主视频画布内
         规则网格平铺（保持各自比例缩放到格子内、格子内居中）。放不下时提示数量过多，
-        保持原状不修改任何设置，让用户调小缩放后重试。"""
+        保持原状不修改任何设置，让用户调小缩放后重试。
+
+        2026-11-24（用户实测 bug，base 同源）：先点「计算平铺」把画布改成
+        1400x1920，再点「主视频内平铺」——子视频坐标是按**主视频** W/H 算的，
+        旧 pad 却还生效 ⇒ 全部挤在大画布左上角。内平铺的语义就是「不新增画布」，
+        所以这里**只取消「启用画布偏移」勾选**（用户 2026-11-24 03:27 定案），
+        不回退/不覆写左边的宽高输入框 —— 那是用户上次填的值，留着即可。
+        pad_enabled_var 与 merge_smart_tile 同源；传了才回填界面勾选。"""
         if alert_if(main_track_idx is None or main_track_idx >= len(self.merge_tracks), _("错误"), _("无效的主视频轨道索引"), 'error'):
             return
         main_track = self.merge_tracks[main_track_idx]
@@ -68618,6 +70004,15 @@ class FFmpegBatchGUI:
             t.enc_settings['scale_width'] = str(u_w)
             t.enc_settings['scale_height'] = ''
             t.enc_settings['scale_method'] = 'width'
+
+        # 🔴 2026-11-24（用户实测 base 同源 bug）：内平铺 = 主视频铺底、不新增画布。
+        #   若之前点过「计算平铺」（画布 1400x1920），旧 pad 仍生效 ⇒ 上面按主视频 W/H
+        #   算出的坐标全落在大画布左上角。用户定案（2026-11-24 03:27）：
+        #   **只取消「启用画布偏移」勾选**，不回退/不覆写左边的宽高（那是用户上次填的值）。
+        main_track.enc_settings['pad_enabled'] = False
+        main_track.pad_enabled = False
+        if pad_enabled_var is not None:
+            pad_enabled_var.set(False)
 
         self.merge_refresh_ui()
         if warn_msg:
@@ -79531,7 +80926,7 @@ class FFmpegBatchGUI:
         menu.add_command(label=_("快照（画中画合成）"), command=lambda: self.merge_preview_selected(with_snapshot=True))
         menu.add_command(label=_("缩略图"), command=self._contact_sheet_selected_track)
         menu.add_command(label=_("查看媒体信息"), command=self._merge_media_info_selected)
-        menu.add_command(label=_("查看频谱（整段音频）"), command=self._merge_spectrum_selected)
+        menu.add_command(label=_("查看频谱"), command=self._merge_spectrum_selected)
         # 「时间预览引擎（主视频轨合成）」入口已删除（2026-09-20 用户确认）：它与下面的
         # 「实时预览（简易时间引擎）」功能重复——后者按模式自动分派（串行合并图 / 画中画图 /
         # 单轨合成图），前者在被覆盖后只剩冗余。_time_preview_pipe_merge 方法保留：
@@ -79732,7 +81127,8 @@ class FFmpegBatchGUI:
         if alert_if(not indices, _("提示"), _("请先选中一条轨道"), 'info'):
             return
         _track = self.merge_tracks[indices[0]]
-        self._show_spectrum_dialog(getattr(_track, "file_path", ""))
+        self._show_spectrum_dialog(getattr(_track, "file_path", ""),
+                                   getattr(_track, "enc_settings", None))
 
     def _quick_speed_preset_value(self, tier):
         """速度档 → 当前编码器 preset 表里第一个命中的档位值。
@@ -79848,8 +81244,9 @@ class FFmpegBatchGUI:
         menu.add_command(label=_("查看媒体信息"),
                          command=lambda: self._show_media_info_dialog(self.input_file.get().strip(),
                                                                       self.get_current_settings()))
-        menu.add_command(label=_("查看频谱（整段音频）"),
-                         command=lambda: self._show_spectrum_dialog(self.input_file.get().strip()))
+        menu.add_command(label=_("查看频谱"),
+                         command=lambda: self._show_spectrum_dialog(
+                             self.input_file.get().strip(), self.get_current_settings()))
         # 时间预览引擎（2026-09-20 Phase 1）：同一张合成图改走 ffmpeg -filter_complex → rawvideo
         # 管道，由内置 SimplePreviewer 渲染 —— 保留标记/波形/步进，且无需 mpv/ffplay。
         menu.add_command(label=_("实时预览（简易时间引擎，画面小）"), command=self._time_preview_pipe_current)
@@ -80619,14 +82016,20 @@ class FFmpegBatchGUI:
         return cap.data if cap.ok else None
 
     def _show_spectrum_dialog(self, path, settings=None):
-        """右键「查看频谱」公共出口：整段音频 → showspectrumpic（log 刻度）→ 内存 PPM → 快照窗显示。
+        """右键「查看频谱」公共出口：静态谱图 → 内存 PPM → 快照窗显示。
 
-        形态（2026-11-20 用户拍板）：静态全曲谱图 + log 对数频率刻度 + 整段音频。
-          · 横轴时间、纵轴频率(Hz, log)、颜色=幅度(dBFS)，legend=1 自带坐标与图例。
+        形态（2026-11-20 用户拍板；2026-11-23 频率轴下拉；2026-11-24 再加频段/时间范围）：
+          · 频率轴默认 **lin**（log 顶标签易看错假 320k 的切频点）；
+          · 频段默认「完整频段」= 不拼 stop（实测长音频快约 5 倍），要补到 Nyquist 由下拉选；
+          · 时间范围：来源勾了「启用截取片段」就**直接按截取时间**生成（自动选中
+            「截取时间」，前置 -ss/-t，同素材再快约 7 倍）；没截取则落「完整时间」。
+            窗口里仍可手动切回另一项，切完点「重新获取」生效。
+          · 横轴时间、纵轴频率(Hz)、颜色=幅度(dBFS)，legend=1 自带坐标与图例。
           · 只画**音轨**：先 ffprobe 确认有音频流；虚拟源（无音轨）明确提示，不跑空 ffmpeg。
           · 出图复用 `_ffmpeg_ppm_to_bytes`（ffmpeg_cmd_to_pipe → PPM pipe），零磁盘写；
             复用 `_show_snapshot_async` / `_display_snapshot` 的窗口骨架（win_key='spectrum'）。
-          · settings 仅占位对齐 `_show_media_info_dialog` 的三处入口签名，频谱不依赖设置。
+          · settings 与 `_show_media_info_dialog` 同口径：任务取 task.settings、
+            封装轨取 enc_settings、转换页取 get_current_settings()；只读，不回写。
 
         ⚠️ showspectrumpic 是 A→V 滤镜：必须 `[0:a:0]...[v]` + `-map [v]`，不能套 -vf（那是视频链）。
         """
@@ -80647,36 +82050,108 @@ class FFmpegBatchGUI:
         if not _audio_streams:
             alert_if(True, _("提示"), _("该文件没有音频流，无法生成频谱图"), 'info')
             return
-        # 🔴 频谱纵轴两层问题（mcopy 移植说明 §2/§3，2026-11-21）：
-        #   ① showspectrumpic 不给 stop 时频率只到 Nyquist 的 79.6%（48k→19093Hz），
-        #      顶部是真的被切平不画 —— 必须按 ffprobe 的 sample_rate 拼 stop=Nyquist；
-        #   ② 刻度标签仍固定为 stop×0.796，FFmpeg 无参数可改 —— 只在显示层叠白字。
-        # 读不到 sample_rate 时 stop 与标注都不拼（不瞎写上限）。
+        # 🔴 2026-11-24：stop 从「必拼」改成频谱窗下拉可选，默认不拼（长音频快约 5 倍）；
+        #    叠字函数只负责左上角那个 Nyquist 数值，与命令拼串彻底解耦。
+        # 读不到 sample_rate 时不叠数值；此时即使下拉选「到 Nyquist」也不瞎拼 stop。
         _sr = _spectrum_sample_rate(info)
-        _nyq = str(_sr // 2) if _sr > 0 else ""
-        # out_png 只是 ffmpeg_cmd_to_pipe 的占位（会被剥掉改 pipe:1），永不落盘。
-        out_png = os.path.join(tempfile.gettempdir(), "spectrum_placeholder.png")
-        vf = ("[0:a:0]showspectrumpic=s=1200x620:legend=1:"
-              "fscale=log:scale=log:color=intensity")
-        if _nyq:
-            vf += ":stop=" + _nyq
-        vf += "[v]"
-        cmd = [self.ffmpeg_cmd, "-y", "-hide_banner", "-loglevel", "error",
-               "-i", p, "-filter_complex", vf, "-map", "[v]",
-               "-frames:v", "1", out_png]
+        # 截取时间：只在来源确实开了 trim_enabled 时才记下来，由窗口下拉决定用不用。
+        # 口径与预览/封装一致（trim_start/trim_end 字符串经 time_to_seconds 转秒）。
+        _trim = None
+        if settings and settings.get("trim_enabled", False):
+            try:
+                _s = str(settings.get("trim_start", "") or "").strip()
+                _e = str(settings.get("trim_end", "") or "").strip()
+                _ts = time_to_seconds(_s) if _s else 0.0
+                _te = time_to_seconds(_e) if _e else None
+                if _ts is None:
+                    _ts = 0.0
+                if _te is not None and _te <= _ts:
+                    _te = None
+                if _ts > 0 or _te is not None:
+                    _trim = (_ts, _te)
+            except (TypeError, ValueError):
+                _trim = None
+        # 🔴 用户 2026-11-24 拍板：来源勾了截取 ⇒ 直接按截取时间生成，不再默认整段。
+        # 窗口下拉会回填成「截取时间」，但仍允许手动切回「完整时间」再重新获取。
+        _range_idx = 1 if _trim else _SPECTRUM_RANGE_DEFAULT
+        cmd, out_png, _nyq = self._build_spectrum_cmd(
+            p, _sr, _SPECTRUM_FSCALE_DEFAULT, _SPECTRUM_STOP_DEFAULT,
+            _trim, _range_idx)
+
         def _display(d, _label=_nyq):
             self._display_snapshot(_ppm_overlay_nyquist(d, _label) if _label else d,
                                    "spectrum", prefix=_("频谱"))
         self._show_snapshot_async(
             cmd, out_png, "spectrum", _("频谱 · %s") % os.path.basename(p),
-            _("正在生成频谱（整段音频）…"), _display)
+            _("正在生成频谱（截取时间）…") if _range_idx else _("正在生成频谱…"),
+            _display,
+            spectrum_ctx={"src": p, "rate": _sr,
+                          "fscale": _SPECTRUM_FSCALE_DEFAULT,
+                          "stop_idx": _SPECTRUM_STOP_DEFAULT,
+                          "range_idx": _range_idx,
+                          "trim": _trim})
+
+    def _build_spectrum_cmd(self, p, sr, fscale_idx=_SPECTRUM_FSCALE_DEFAULT,
+                            stop_idx=_SPECTRUM_STOP_DEFAULT, trim=None,
+                            range_idx=_SPECTRUM_RANGE_DEFAULT):
+        """频谱命令（首次生成 / 「重新获取」两处共用这一份拼串，禁止各写一份）。
+
+        fscale_idx：0=lin / 1=log（= 下拉顺序），越界夹回；`scale=log` 是**幅度色标**
+        （dB 刻度），与频率轴 `fscale` 是两回事，别混。
+        stop_idx：0=不拼 stop（默认）/ 1=拼 stop=<sr/2>（到 Nyquist）；读不到 sr 时都不拼。
+        trim：(start_sec, end_sec|None)，来源的截取设置；range_idx=1 且 trim 非空才前置 -ss/-t。
+        🔴 -ss/-t 必须放在 `-i` **之前**才省解码（实测 60s 片段 0.21s vs 全曲 1.45s）；
+           end 用「end−start」而不是直接 -to，避免 -ss 后时间基准错位。
+        返回 (cmd, out_png, nyquist_label)；nyquist_label 恒取 sr/2，**与 stop 下拉无关**
+        （只喂左上角叠字），out_png 只是 `ffmpeg_cmd_to_pipe` 的占位，永不落盘。
+        """
+        try:
+            _fi = int(fscale_idx)
+        except (TypeError, ValueError):
+            _fi = _SPECTRUM_FSCALE_DEFAULT
+        _fi = 0 if _fi <= 0 else 1
+        _fs = "lin" if _fi == 0 else "log"
+        try:
+            _si = int(stop_idx)
+        except (TypeError, ValueError):
+            _si = _SPECTRUM_STOP_DEFAULT
+        _si = 0 if _si <= 0 else 1
+        try:
+            _ri = int(range_idx)
+        except (TypeError, ValueError):
+            _ri = _SPECTRUM_RANGE_DEFAULT
+        _ri = 0 if _ri <= 0 else 1
+        _nyq = str(sr // 2) if sr and sr > 0 else ""
+        out_png = os.path.join(tempfile.gettempdir(), "spectrum_placeholder.png")
+        vf = ("[0:a:0]showspectrumpic=s=1200x620:legend=1:"
+              "fscale=%s:scale=log:color=intensity" % _fs)
+        if _si == 1 and _nyq:
+            vf += ":stop=" + _nyq
+        vf += "[v]"
+        cmd = [self.ffmpeg_cmd, "-y", "-hide_banner", "-loglevel", "error"]
+        if _ri == 1 and trim:
+            try:
+                _ts = float(trim[0] or 0.0)
+                _te = float(trim[1]) if trim[1] is not None else None
+            except (TypeError, ValueError, IndexError):
+                _ts, _te = 0.0, None
+            if _ts > 0:
+                cmd.extend(["-ss", _ffsec(_ts)])
+            if _te is not None and _te > _ts:
+                cmd.extend(["-t", _ffsec(_te - _ts)])
+        cmd.extend(["-i", p, "-filter_complex", vf, "-map", "[v]",
+                    "-frames:v", "1", out_png])
+        return cmd, out_png, _nyq
 
     def _show_snapshot_async(self, cmd, out_png, win_key, title, running_text, display_cb,
-                             save_dir=None, save_name=""):
+                             save_dir=None, save_name="", spectrum_ctx=None):
         """通用快照入口：构造命令 → 开/复用独立窗口（先显示'生成中'）→ 线程生成后回填。
         win_key 区分不同快照窗口（如 'pip' / 'wm' / 'sheet'），窗口属性存于 self._snap_ui[win_key]。
         display_cb(img_bytes) 在主线程执行，用于把图像显示回窗口（内存管道，零磁盘写）。
-        save_dir 非 None 时窗口加「保存到…/一键保存」按钮；save_name 为一键保存的默认文件名（不含扩展名）。"""
+        save_dir 非 None 时窗口加「保存到…/一键保存」按钮；save_name 为一键保存的默认文件名（不含扩展名）。
+        spectrum_ctx（仅 win_key='spectrum'）：{"src","rate","fscale","stop_idx",
+        "range_idx","trim"} —— 频谱窗「重新获取」要拿源路径、采样率、截取区间重跑，
+        不缓存就得再 probe 一次（多一个进程）。三个下拉每次开窗都回落到默认选择。"""
         if not self.ffmpeg_cmd:
             return
         if not hasattr(self, "_snap_ui"):
@@ -80687,7 +82162,22 @@ class FFmpegBatchGUI:
             ui = {"win": win, "label": ttk.Label(win), "status": ttk.Label(win, text="")}
             ui["label"].pack(padx=6, pady=6)
             ui["status"].pack(padx=6, pady=(0, 6))
+            if win_key == "spectrum":
+                self._build_spectrum_bar(ui)
             self._snap_ui[win_key] = ui
+        if spectrum_ctx:
+            ui.update(spectrum_ctx)
+            for _k, _ck, _def in (
+                    ("fscale", "spec_combo", _SPECTRUM_FSCALE_DEFAULT),
+                    ("stop_idx", "spec_stop_combo", _SPECTRUM_STOP_DEFAULT),
+                    ("range_idx", "spec_range_combo", _SPECTRUM_RANGE_DEFAULT)):
+                _combo = ui.get(_ck)
+                if _combo is None:
+                    continue
+                try:
+                    _combo.current(int(spectrum_ctx.get(_k, _def)))
+                except (TypeError, ValueError):
+                    _combo.current(_def)
         ui["win"].title(title)
         ui["status"].config(text=running_text)
         ui["label"].config(image="", text=_("生成中…"))
@@ -80714,6 +82204,120 @@ class FFmpegBatchGUI:
             else:
                 self.root.after(0, lambda: (_show_win(center=True),
                                              ui["status"].config(text=_("快照生成失败"))))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _build_spectrum_bar(self, ui):
+        """频谱窗底部控件条：状态 + 频率轴 / 频段 / 时间范围三个下拉 + 「重新获取」同一行居中。
+
+        🔴 切换下拉**只改选择、不重跑**：重跑一张谱 2~3 秒（长 flac 实测），误点一下
+           就白等，所以必须点「重新获取」才应用。切完的提示写进状态栏，不另占一行。
+        ⚠️ 三个下拉都只读，宽度 10；总宽约 600px，谱图本身 1200px，不会撑破窗口。
+        ⚠️ 字体走 ttk 默认（本项目界面统一 ttk；mcopy 那份 `lfMessageFont` 是 Win32 原生
+           ComboBox 才需要的，Tk 的 ttk.Combobox 不吃宋体）。
+        """
+        bar = ttk.Frame(ui["win"])
+        bar.pack(fill="x", padx=6, pady=(0, 6))
+        ui["spec_bar"] = bar
+        # 一行居中：status → 下拉 → 按钮。
+        # Tk 的 pack(in_=...) 不会给已 pack 的控件换父容器 ⇒ 旧 status 必须重建，
+        # 重建时它原来占的那一行也自动收掉（不再有「状态一行、控件一行」）。
+        _old_status = ui.get("status")
+        _old_text = _old_status.cget("text") if _old_status is not None else ""
+        if _old_status is not None:
+            _old_status.destroy()
+        row = ttk.Frame(bar)
+        row.pack(anchor="center")
+        ui["spec_row"] = row
+        ui["status"] = ttk.Label(row, text=_old_text)
+        ui["status"].pack(side="left", padx=(0, 8))
+        combo = ttk.Combobox(row, state="readonly", width=10,
+                             values=[_(v) for v in _SPECTRUM_FSCALE_LABELS])
+        combo.current(_SPECTRUM_FSCALE_DEFAULT)
+        combo.pack(side="left")
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e: ui["status"].config(
+                       text=_("切换频率轴后点「重新获取」生效")))
+        ui["spec_combo"] = combo
+        stop_combo = ttk.Combobox(row, state="readonly", width=10,
+                                  values=[_(v) for v in _SPECTRUM_STOP_LABELS])
+        stop_combo.current(_SPECTRUM_STOP_DEFAULT)
+        stop_combo.pack(side="left", padx=(6, 0))
+        stop_combo.bind("<<ComboboxSelected>>",
+                        lambda _e: ui["status"].config(
+                            text=_("切换频段后点「重新获取」生效")))
+        # 详细 tooltip：stop 是什么、两种选择的速度/判读差异、左上数值与之无关。
+        ui["spec_stop_tip"] = ToolTip(stop_combo, _(_SPECTRUM_STOP_TIP), wraplength=620)
+        ui["spec_stop_combo"] = stop_combo
+        range_combo = ttk.Combobox(row, state="readonly", width=10,
+                                   values=[_(v) for v in _SPECTRUM_RANGE_LABELS])
+        range_combo.current(_SPECTRUM_RANGE_DEFAULT)
+        range_combo.pack(side="left", padx=(6, 0))
+        range_combo.bind("<<ComboboxSelected>>",
+                         lambda _e: ui["status"].config(
+                             text=_("切换时间范围后点「重新获取」生效")))
+        ui["spec_range_combo"] = range_combo
+        btn = ttk.Button(row, text=_("重新获取"),
+                         command=lambda: self._spectrum_refetch("spectrum"))
+        btn.pack(side="left", padx=(6, 0))
+        ui["spec_btn"] = btn
+
+    def _spectrum_refetch(self, win_key):
+        """按当前下拉重跑频谱（切轴 / 源文件被替换 / 上次失败重试，都走这一条）。
+
+        三条语义照 mcopy §3.4：
+          ① 只认按钮——三个下拉的 `<<ComboboxSelected>>` **不绑定**任何重跑；
+          ② 失败**保留旧图**（不调 `_display_snapshot`，旧 PhotoImage 原样在看）；
+          ③ 重跑期间按钮变「生成中…」并禁用，避免连点叠进程。
+        三个下拉都是构造参数而不是全局配置 —— 本窗口改选择不写回设置、不影响后续文件。
+        🔴 选「截取时间」但来源没有 trim 时，回落完整时间并在状态栏说明，不瞎造切点。
+        """
+        ui = getattr(self, "_snap_ui", {}).get(win_key)
+        if not ui or not ui["win"].winfo_exists():
+            return
+        _src = str(ui.get("src") or "")
+        if not _src:
+            return
+        try:
+            _rate = int(ui.get("rate") or 0)
+        except (TypeError, ValueError):
+            _rate = 0
+        _sel = ui["spec_combo"].current()
+        if _sel < 0:
+            _sel = _SPECTRUM_FSCALE_DEFAULT
+        _stop = (ui["spec_stop_combo"].current()
+                 if ui.get("spec_stop_combo") is not None else _SPECTRUM_STOP_DEFAULT)
+        if _stop < 0:
+            _stop = _SPECTRUM_STOP_DEFAULT
+        _range = (ui["spec_range_combo"].current()
+                  if ui.get("spec_range_combo") is not None else _SPECTRUM_RANGE_DEFAULT)
+        if _range < 0:
+            _range = _SPECTRUM_RANGE_DEFAULT
+        _trim = ui.get("trim")
+        _hint = ""
+        if _range == 1 and not _trim:
+            _range = _SPECTRUM_RANGE_DEFAULT
+            _hint = _("（来源无截取设置，按完整时间）")
+        _cmd, _out_png, _nyq = self._build_spectrum_cmd(
+            _src, _rate, _sel, _stop, _trim, _range)
+        _btn = ui["spec_btn"]
+        _old = _btn.cget("text")
+        _btn.config(text=_("生成中…"), state="disabled")
+        ui["status"].config(text=_("正在重新生成频谱{0}…").format(_hint))
+
+        def worker():
+            _data = self._ffmpeg_ppm_to_bytes(_cmd, _out_png)
+
+            def _done():
+                if not ui["win"].winfo_exists():
+                    return
+                _btn.config(text=_old, state="normal")
+                if _data:
+                    self._display_snapshot(
+                        _ppm_overlay_nyquist(_data, _nyq) if _nyq else _data,
+                        win_key, prefix=_("频谱"))
+                else:
+                    ui["status"].config(text=_("重新获取失败，已保留上一张频谱图"))
+            self.root.after(0, _done)
         threading.Thread(target=worker, daemon=True).start()
 
     def _save_sheet_as(self, ui):
@@ -81224,7 +82828,11 @@ class FFmpegBatchGUI:
         if len(evs) < 2 and not self._has_any_video_node_fx():
             return None
         _tail = [x for x in build_end_overlay_frags(end_settings) if x]
-        _tail.append(_pv_fit_scale(box_w, box_h))
+        try:
+            _sar = str(self.get_current_settings().get("scale_setsar", "") or "")
+        except Exception:
+            _sar = ""
+        _tail.append(_pv_fit_scale(box_w, box_h, setsar=_sar))
         try:
             cmd, _u = self._build_pip_snapshot_cmd(
                 evs[0], evs[1:], tap_seek=t, append_vf=",".join(_tail),
@@ -82698,6 +84306,13 @@ class FFmpegBatchGUI:
                             content_time=0.0,
                             content_alpha=True,
                             coord_box=True,
+                            # 2026-12-02：本窗口画布=主视频渲染尺寸（水印叠加到主视频上），
+                            # 与文字水印位置编辑器同源 ⇒ 精确缩放换画布时同样要提示。
+                            # main_video_size 是外部传入的画布（节点/画布模式）时不提示，
+                            # 那条路的画布不是主视频精确缩放的结果。
+                            exact_canvas_note=(main_video_size is None
+                                               and exact_canvas_note_of(main_settings,
+                                                                        main_w, main_h)),
                         )
                     overlay_frame = OverlayPositionFrame(
                         page_overlay,
@@ -83324,9 +84939,13 @@ class FFmpegBatchGUI:
                                             # 全部意义）：把当前控件值当 node_fx 覆盖喂进构图
                                             # ⇒ 改了混合模式/透明度立刻可见，不必先保存。
                                             # 格式与 `_node_fx_excl` 一致（**值必须是列表**）。
+                                            try:
+                                                _sar = str(self.get_current_settings().get("scale_setsar", "") or "")
+                                            except Exception:
+                                                _sar = ""
                                             _c, _u = self._build_pip_snapshot_cmd(
                                                 _evs2[0], _evs2[1:], tap_label=_tp,
-                                                tap_seek=_tt, append_vf=_pv_fit_scale(bw, bh),
+                                                tap_seek=_tt, append_vf=_pv_fit_scale(bw, bh, setsar=_sar),
                                                 node_fx_override={overlay_group_fx_key:
                                                                   [dict(_pv_sub_settings())]},
                                                 pipe_ppm=True, scene="group_row_preview")
@@ -83375,7 +84994,11 @@ class FFmpegBatchGUI:
                                         chroma_settings=None)
                                     if _blur and _blur != "null":
                                         _tail.append(_blur)
-                            _tail.append(_pv_fit_scale(bw, bh))
+                            try:
+                                _sar = str(self.get_current_settings().get("scale_setsar", "") or "")
+                            except Exception:
+                                _sar = ""
+                            _tail.append(_pv_fit_scale(bw, bh, setsar=_sar))
                             _ncmd = None
                             with suppress(Exception):
                                 _ncmd = _ncb(t, ",".join(_tail))
@@ -87395,7 +89018,7 @@ class FFmpegBatchGUI:
         menu.add_command(label=_("预览选中任务"), command=self.preview_selected_task)
         menu.add_command(label=_("预览选中任务(快照)"), command=lambda: self.preview_selected_task(with_snapshot=True))
         menu.add_command(label=_("查看媒体信息"), command=lambda: self._show_task_media_info(item))
-        menu.add_command(label=_("查看频谱（整段音频）"), command=lambda: self._show_task_spectrum(item))
+        menu.add_command(label=_("查看频谱"), command=lambda: self._show_task_spectrum(item))
         menu.add_command(label=_("创建缩略图"), command=self._contact_sheet_selected_task)
         menu.add_separator()
         menu.add_command(label=_("恢复列宽"), command=self.reset_task_tree_columns)
@@ -89311,7 +90934,7 @@ class SegmentEditor:
                 return
         if dur > 0:
             self.segment_total_label.config(
-                text=_('分段视频总时长: {0}:.1f秒 ({1})').format(dur, seconds_to_time(dur)))
+                text=_('分段视频总时长: {0:.1f}秒 ({1})').format(dur, seconds_to_time(dur)))
         else:
             self.segment_total_label.config(text=_("分段视频总时长: 0秒（请添加片段）"))
 
