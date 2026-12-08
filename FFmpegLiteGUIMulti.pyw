@@ -1456,6 +1456,116 @@ def cmd_filter_desc_short(desc):
     return s.strip()
 
 
+# ===== 滤镜说明中文旁挂表（2026-12-04，批 0 地基）=====
+#
+# `-h` 的说明是 C 源码里的英文字面量，FFmpeg **没有**任何 CLI 本地化机制（无 gettext）
+# ⇒ 译文只能以「英文原文 → 中文」的旁挂表存在，运行时查表替换**显示**文本。
+# 命令拼接（`cmd_filter_build` / `cmd_filter_escape`）一个字节都不碰。
+#
+# 落盘：程序目录 `filter_doc_zh/NN-*.json`，一个批次一个文件，UTF-8 无 BOM + LF：
+#     {"meta": {"batch": 2, "count": 550}, "entries": {"英文原文": "中文"}}
+# `00-overrides.json` 是例外：顶层键 `滤镜.参数`，优先级高于主表（`set size` 在
+# scale/crop 里含义不同，同形不同义就靠它兜）。
+#
+# 🔴 三条纪律：
+#   ① 目录不存在 / JSON 坏 / 这一句没译 ⇒ **原样返回英文**，绝不报错、绝不留空
+#      （英文永远可读是底线，"半份中文"才是灾难）；
+#   ② key ＝ 已去尾巴的英文原文（`cmd_filter_desc_short` 口径）再折空白。
+#      别名后缀「（别名 x）」是程序自己加的，**绝不进 key**；
+#   ③ 换 ffmpeg 后新句自动回退英文，等 `pending-<ver>.json` 补齐（见计划 G7）。
+CMD_FILTER_ZH_DIRNAME = "filter_doc_zh"
+# `dir` 留空＝脚本目录下的 `filter_doc_zh`；测试/探针可以改写它指向临时目录。
+_CMD_FILTER_ZH = {"dir": "", "loaded": False, "map": {}, "over": {}, "bad": []}
+
+
+def cmd_filter_zh_dir():
+    """译文目录＝**脚本/exe 同级的** `filter_doc_zh`，只查这一级。
+
+    🔴 2026-12-04 用户定案：发布时 multi 与 base 是**同级目录**，数据就放在脚本旁边。
+       加「上一级」搜索反而会在别人的目录结构里误命中 —— 本地开发用链接/副本让
+       子目录也有这一层即可，检测逻辑不许再长出第二条路径。
+    """
+    _d = _CMD_FILTER_ZH.get("dir")
+    if _d:
+        return _d
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        CMD_FILTER_ZH_DIRNAME)
+
+
+def cmd_filter_zh_key(s):
+    """英文说明 → 查表 key：空白折成单空格再 strip。
+
+    `-h` 的同一句在不同滤镜里缩进/换行可能不同，逐字节比对会漏；折空白后
+    2,786 条唯一键才是那个「去重后」的体量（见计划 §1）。
+    """
+    return " ".join(str(s or "").split())
+
+
+def cmd_filter_zh_reload():
+    """重读 `filter_doc_zh/*.json` → 返回 `{英文原文: 中文}`。
+
+    只在窗口打开 / 切「显示原文」时调一次（20 个 JSON 也就几十毫秒）；
+    逐格显示走缓存，不做任何 stat。
+    """
+    _d = cmd_filter_zh_dir()
+    zh, over, bad = {}, {}, []
+    try:
+        _names = sorted(n for n in os.listdir(_d) if n.lower().endswith(".json"))
+    except OSError:
+        _names = []                      # 目录不存在＝还没翻译，正常状态
+    for _n in _names:
+        try:
+            with open(os.path.join(_d, _n), "r", encoding="utf-8-sig") as _f:
+                _obj = json.load(_f)
+        except Exception:
+            bad.append(_n)               # 坏文件跳过，其余照用（半份也比零份强）
+            continue
+        if not isinstance(_obj, dict):
+            bad.append(_n)
+            continue
+        if _n.lower().startswith("00-override"):
+            for _k, _v in _obj.items():
+                if isinstance(_v, str) and _v.strip() and not _k.startswith("_"):
+                    over[_k] = _v.strip()
+            continue
+        if _n.lower().startswith("01-term"):
+            continue                     # 术语表（批 1）：是给人/门禁看的口径，不是显示文本
+        _ent = _obj.get("entries")
+        if not isinstance(_ent, dict):
+            _ent = {k: v for k, v in _obj.items() if isinstance(v, (str, dict))}
+        for _k, _v in _ent.items():
+            # 值两种形态都吃：`"中文"` 或 `{"zh": "中文", "level": …, "uses": …}`
+            #   —— 后者是给 HTML 浏览器 / 人工 review 用的规范格式，程序只取 `zh`。
+            _z = _v.get("zh") if isinstance(_v, dict) else _v
+            if isinstance(_z, str) and _z.strip():
+                zh[cmd_filter_zh_key(_k)] = _z.strip()
+    _CMD_FILTER_ZH.update(map=zh, over=over, bad=bad, loaded=True)
+    return zh
+
+
+def cmd_filter_zh_text(desc, filt="", opt=""):
+    """英文说明 → 中文；查不到就**原样返回英文**。
+
+    `filt`/`opt` 都给了才查 `00-overrides`（滤镜级说明没有"参数"这一层）。
+    """
+    if not desc:
+        return desc
+    if not _CMD_FILTER_ZH["loaded"]:
+        cmd_filter_zh_reload()
+    if filt and opt:
+        _v = _CMD_FILTER_ZH["over"].get("%s.%s" % (filt, opt))
+        if _v:
+            return _v
+    return _CMD_FILTER_ZH["map"].get(cmd_filter_zh_key(desc)) or desc
+
+
+def cmd_filter_zh_count():
+    """已装好多少条译文（状态栏显示用；0 ＝ 纯英文，与加这个功能之前逐字一致）。"""
+    if not _CMD_FILTER_ZH["loaded"]:
+        cmd_filter_zh_reload()
+    return len(_CMD_FILTER_ZH["map"])
+
+
 def cmd_filter_escape(val):
     r"""滤镜参数**值** → 能塞进滤镜串的安全形态（必要时整体加单引号）。
 
@@ -17805,8 +17915,8 @@ def build_drawtext_filter(tw_settings: dict, trim_start=0.0, speed_factor=1.0, t
     color = tw_settings.get("font_color", "#FFFFFF")
     opacity = _opt_float(tw_settings.get("opacity", 1.0), 1.0)
     opacity = max(0.0, min(1.0, opacity))
-    x_expr = tw_settings.get("overlay_x", "10").strip() or "10"
-    y_expr = tw_settings.get("overlay_y", "10").strip() or "10"
+    x_expr = _tw_xexpr_norm(tw_settings.get("overlay_x", "10").strip() or "10")
+    y_expr = _tw_xexpr_norm(tw_settings.get("overlay_y", "10").strip() or "10")
     # 动态轨迹（与图片/视频水印同套逻辑；文字尺寸用 tw/th，主画布用 main_w/main_h）
     _mv = (tw_settings.get("move_mode", "") or "").strip()
     _wpr = None
@@ -18666,6 +18776,40 @@ def build_end_concat_filters(tail_path: str, tail_sec: float,
     return f"{tail_chain};{main_trim}{concat_in}[v_tail]concat=n=2:v=1:a=0{out_label}"
 
 
+# ---- 文字水印坐标表达式口径（2026-12-08）----
+# 🔴 drawtext 的表达式环境里 `W`/`w` **都是帧宽**，没有「叠加对象尺寸」的含义；
+#    overlay 的环境里 `w`/`h` 是叠加对象、`main_w`/`main_h` 才是主画布，且**没有**
+#    text_w/text_h（写了就是 `Undefined constant`，整条 filtergraph 失败）。
+#    两套口径各一个纯函数，禁止在调用点各自 replace —— 与 base 逐字同源。
+_TW_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _tw_xexpr_norm(expr: str) -> str:
+    """老叠加页口径 `W-w-10` → drawtext 口径 `w-text_w-10`（本机 ffmpeg 实测渲染不同）。"""
+    s = str(expr or "")
+    if not re.search(r"(?<![A-Za-z0-9_])[WH](?![A-Za-z0-9_])", s):
+        return s
+    # 🔴 单趟按原 token 判定：先 W→w 再 w→text_w 会把刚换出的 w 又改成 text_w。
+    _map = {"W": "w", "H": "h", "w": "text_w", "h": "text_h"}
+    return _TW_IDENT_RE.sub(lambda m: _map.get(m.group(0), m.group(0)), s)
+
+
+def _tw_overlay_expr(expr: str, tw: int, th: int) -> str:
+    """drawtext 口径 → overlay 口径：text_w/tw → 数值宽，text_h/th → 数值高，裸 w/h → main_w/main_h。"""
+    def _sub(m):
+        tok = m.group(0)
+        if tok in ("text_w", "tw"):
+            return str(int(tw))
+        if tok in ("text_h", "th"):
+            return str(int(th))
+        if tok == "w":
+            return "main_w"
+        if tok == "h":
+            return "main_h"
+        return tok
+    return _TW_IDENT_RE.sub(_sub, str(expr or ""))
+
+
 def build_text_watermark_filtergraph(tw_settings: dict, main_label: str = "", out_label: str = "[v_tw]",
                                      trim_start=0.0, speed_factor=1.0, tag: str = ""):
     """
@@ -18717,8 +18861,8 @@ def build_text_watermark_filtergraph(tw_settings: dict, main_label: str = "", ou
     color = tw_settings.get("font_color", "#FFFFFF")
     opacity = _opt_float(tw_settings.get("opacity", 1.0), 1.0)
     opacity = max(0.0, min(1.0, opacity))
-    x_expr = (tw_settings.get("overlay_x", "10") or "10").strip() or "10"
-    y_expr = (tw_settings.get("overlay_y", "10") or "10").strip() or "10"
+    x_expr = _tw_xexpr_norm((tw_settings.get("overlay_x", "10") or "10").strip() or "10")
+    y_expr = _tw_xexpr_norm((tw_settings.get("overlay_y", "10") or "10").strip() or "10")
 
     # 局部变色（方案 A）：把带标记文本解析成「逐行段列表」，存在非默认色才切段。
     # enable_expr / border / default_fc_val 提到外层，供 _dt_parts 与链式切段共用同一口径。
@@ -18864,6 +19008,12 @@ def build_text_watermark_filtergraph(tw_settings: dict, main_label: str = "", ou
         if _mx is not None:
             x_expr = _mx.replace("W", "main_w").replace("H", "main_h")
             y_expr = _my.replace("W", "main_w").replace("H", "main_h")
+    # 🔴 overlay 口径折算（2026-12-08）：overlay 里 text_w/text_h 不存在、裸 w/h 是叠加层
+    #    尺寸 ⇒ 换数值内容盒 + main_w/main_h 才出得了图（与 base 同源）。
+    #    ⚠️ 列表轨迹（waypoints）例外：它的 `w/h` 本来就是叠加对象尺寸（overlay 语义）。
+    if _mv != "waypoints":
+        x_expr = _tw_overlay_expr(x_expr, tw, th)
+        y_expr = _tw_overlay_expr(y_expr, tw, th)
     ml = main_label if main_label else ""
     # 透明层用独立 color 源（按 crop 尺寸 tw2×th2），不再 fork ml。
     # ⚠️ 关键：原先用 {ml}format=rgba,colorchannelmixer=aa=0[tw_bg] 时，ml（带图片水印的画布）被
@@ -19248,8 +19398,11 @@ def build_tw_countdown_subgraph(tw_settings, main_label: str = "", out_label: st
 
     # ---- ④ 叠加回主视频：X/Y 沿用普通文字水印语义（= 小窗左上角）----
     _q = lambda s: str(s).replace(chr(39), chr(92) + chr(39))
-    ov_x = (tw_settings.get("overlay_x", "10") or "10").strip() or "10"
-    ov_y = (tw_settings.get("overlay_y", "10") or "10").strip() or "10"
+    ov_x = _tw_xexpr_norm((tw_settings.get("overlay_x", "10") or "10").strip() or "10")
+    ov_y = _tw_xexpr_norm((tw_settings.get("overlay_y", "10") or "10").strip() or "10")
+    # 叠加的是 crop 小窗 ⇒ 内容盒 = 窗口尺寸（overlay 里没有 text_w/text_h）。
+    ov_x = _tw_overlay_expr(ov_x, ww, wh)
+    ov_y = _tw_overlay_expr(ov_y, ww, wh)
     ov_node = f"overlay=x='{_q(ov_x)}':y='{_q(ov_y)}':format=auto"
     _en = _build_drawtext_enable(tw_settings, trim_start=trim_start, speed_factor=speed_factor)
     if _en:
@@ -19414,7 +19567,10 @@ def text_watermark_needs_subgraph(tw_settings) -> bool:
     except (ValueError, TypeError):
         rot = False
     spin = bool(tw_settings.get("spin_enabled", False))
-    sp = _opt_float(tw_settings.get("spin_speed", 0) or 0, 0.0)
+    # 🔴 缺键默认必须与 build_text_watermark_filtergraph 的生成侧逐字一致（60.0，不是 0）。
+    #    曾写成 0：spec 里没有 spin_speed / 值为空串时，这边判「不需要子图」而生成侧却用 60
+    #    画出了 color+rotate+overlay 子图 ⇒ 调用方按 -vf 接，多段子图塞进 -vf ⇒ 整条水印失败。
+    sp = _opt_float(tw_settings.get("spin_speed", 60.0), 60.0)
     if rot or (spin and sp != 0):
         return True
     # 列表轨迹：存在自旋转段 → 需要旋转子图（判定须与 build_text_watermark_filtergraph 一致）
@@ -21104,7 +21260,10 @@ def ffprobe_json(ffprobe_cmd: str, file_path: str, proc_sink=None) -> Optional[D
     （大文件元数据读取可能比窗口寿命长，不杀会残留 ffprobe 进程）。"""
     if not ffprobe_cmd or not os.path.exists(file_path):
         return None
-    cmd = [ffprobe_cmd, "-v", "error", "-print_format", "json", "-show_streams", file_path]
+    # 2026-12-07：顺带 -show_format —— 同一次进程同时拿 format.duration，
+    # _get_media_duration 可直接复用，不再为时长多启一个 ffprobe（160 个素材省 6s）。
+    cmd = [ffprobe_cmd, "-v", "error", "-print_format", "json",
+           "-show_streams", "-show_format", file_path]
     try:
         flags = _ffmpeg_spawn_flags()
         if proc_sink is None:
@@ -22871,7 +23030,7 @@ class VideoEncoderFrame(ttk.LabelFrame):
         #    「码率控制」行还宽 ⇒ 切到硬解编码器时多余宽度摊回三列，把上面「编码器」
         #    「码率控制」两行的控件起点整体顶走。弹窗不参与父容器布局 ⇒ 彻底不撑；
         #    按钮挂进 row2 也让这一行总宽仍窄于「码率控制」行。
-        self.hw_adv_btn = ttk.Button(row2, text=_("硬件编码高级…"),
+        self.hw_adv_btn = ttk.Button(row2, text=_("硬件编码高级参数"),
                                      command=self._open_hw_advanced_dialog, width=14)
         self.hw_adv_btn.pack(side=tk.LEFT, padx=(14, 0))
         ToolTip(self.hw_adv_btn,
@@ -31747,14 +31906,14 @@ class TextWatermarkDialog(tk.Toplevel):
         ttk.Entry(xy_frame, textvariable=self.tw_x_var, width=16).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Label(xy_frame, text=_("Y位置:")).pack(side=tk.LEFT, padx=(0, 2))
         ttk.Entry(xy_frame, textvariable=self.tw_y_var, width=16).pack(side=tk.LEFT)
-        ToolTip(x_label, _("文字水印左上角坐标，支持表达式（如 W-w-10、10、(W-w)/2）。与叠加页同义，仅 X/Y 真正生效，宽度由文字长度决定。"))
+        ToolTip(x_label, _("文字水印左上角坐标，支持表达式（如 w-text_w-10、10、(w-text_w)/2）。与叠加页同义，仅 X/Y 真正生效，宽度由文字长度决定。"))
 
         presets = {
             _("左上"): ("10", "10"),
-            _("右上"): (DEFAULT_OVERLAY_X, "10"),
-            _("左下"): ("10", DEFAULT_OVERLAY_Y),
-            _("右下"): (DEFAULT_OVERLAY_X, DEFAULT_OVERLAY_Y),
-            _("居中"): ("(W-w)/2", "(H-h)/2"),
+            _("右上"): ("w-text_w-10", "10"),
+            _("左下"): ("10", "h-text_h-10"),
+            _("右下"): ("w-text_w-10", "h-text_h-10"),
+            _("居中"): ("(w-text_w)/2", "(h-text_h)/2"),
         }
         preset_frame = ttk.Frame(main)
         preset_frame.grid(row=12, column=0, columnspan=5, sticky="w", pady=(0, 8))
@@ -47478,9 +47637,11 @@ class FFmpegBatchGUI:
         self.running_futures = set()
         self.executor = None
 
-        # 入队预检：单守护线程 + 队列，顺序 ffprobe；结果经 root.after 回主线程刷新
+        # 入队预检：队列 + N 个 daemon worker 并发 ffprobe（N = ffprobe_parallel）；
+        # 结果经 root.after 回主线程刷新（2026-12-07 由单线程改多 worker）
         self._precheck_queue = queue.Queue()
-        self._precheck_thread = None
+        self._precheck_threads = []      # 2026-12-07：预检改多 worker 并发（原单线程）
+        self._precheck_lock = threading.Lock()
 
         self.current_hw_encoding_count = 0
         self.max_hw_parallel = tk.IntVar(value=2)
@@ -47538,6 +47699,13 @@ class FFmpegBatchGUI:
         self._loading_preset = False      # 加载预设标志
         self._updating_preview = False    # 防重入锁标志
         self._batch_update = False        # 批量更新模式标志，用于抑制多次预览刷新
+        self._task_list_batch = 0         # 转换页批量入队：>0 时抑制任务列表整表重建（O(N²)→O(N)）
+        # 批量入队分片状态（2026-12-07）：_convert_batch_files 非 None 表示还有切片在跑，
+        # 期间新来的路径直接并进同一个 list，不另起一轮（两套切片状态会互相覆盖）。
+        self._convert_batch_files = None
+        self._convert_batch_pos = 0
+        self._batch_log_buffer = None     # 批量期间日志缓冲：非 None 时 _append_info_ui 只入缓冲
+        self._task_list_refresh_after_id = None  # 后台回写合并刷新（预检 / 自动去黑边）
         self._trim_precise_hint_shown = False
         self._watermark_precise_hint_shown = False
         self._preview_after_id = None   # after 回调 ID
@@ -49167,6 +49335,22 @@ class FFmpegBatchGUI:
         cache_key = (file_path, mtime, frame_align_fps)
         if cache_key in self._duration_cache:
             return self._duration_cache[cache_key]
+
+        # 2026-12-07：先用流信息缓存里的 format.duration（同一次 ffprobe 已顺带拿到），
+        # 避免为拿时长再启一个 ffprobe 进程 —— 批量入队 160 个素材时这是 6 秒同步开销。
+        try:
+            _info = getattr(self, "_stream_info_cache", {}).get(
+                (normalize_path(file_path), mtime))
+            if _info:
+                _dur = (_info.get("format") or {}).get("duration")
+                if _dur not in (None, "", "N/A"):
+                    _dur = float(_dur)
+                    if frame_align_fps and frame_align_fps > 0 and _dur > 0:
+                        _dur = int(_dur * frame_align_fps + 1e-4) / frame_align_fps
+                    self._duration_cache[cache_key] = _dur
+                    return _dur
+        except (TypeError, ValueError):
+            pass
 
         # 原有 ffprobe 调用
         if not self.ffprobe_cmd:
@@ -57651,6 +57835,11 @@ class FFmpegBatchGUI:
         分段拼接（_generate_segment_concat_command，core 里提前 return）走各自构建器，
         目前**不触发**本提示。
         """
+        # 2026-12-07：批量入队（拖拽/右键一次 160 个）不同步跑 ffprobe —— UI 线程
+        # 每文件约 37ms 的进程启动会累加成十几秒（实测 160 次 6.0s）。位深只是提示、
+        # 不进命令；批量路径改由后台预检结果补（见 _on_precheck_done 的 probe 分支）。
+        if getattr(self, "_task_list_batch", 0) > 0:
+            return
         _pf = str(settings.get("pix_fmt", "") or "").strip()
         _src = None
         _ok = True
@@ -58116,9 +58305,12 @@ class FFmpegBatchGUI:
             cmd_list = append_apple_compat_tag(cmd_list, settings, container)
     
         # 文字水印（旋转/spin）无限源时长限制：优先 -shortest，无音频用 -t
+        # 2026-12-07：main_duration 改为懒探测 —— 原来参数在这里**无条件求值**，
+        # 每个任务都同步启一次 ffprobe 拿时长（160 个素材 = 6s）；而函数体只在
+        # 命令确实含无限透明源且无输出时长时才需要它（内部会自己 probe 兜底）。
         _ensure_tw_duration_limit(
             self, cmd_list, input_path=input_path,
-            main_duration=self._get_media_duration(input_path) if input_path else None,
+            main_duration=None,
             audio_enabled=settings.get("audio_enabled", True),
             image_display_duration=_eff_image_display_duration(settings))
 
@@ -62886,6 +63078,38 @@ class FFmpegBatchGUI:
                            lambda: self._restore_convert_state_dict(copy.deepcopy(_after_snap)))
         messagebox.showinfo(_("成功"), _("已加载预设“{0}”").format(preset_name))
 
+    def restore_default_settings(self):
+        """「预设」菜单 →「恢复默认参数」：转换页参数整页回填启动快照。
+
+        与 load_preset 的差别：预设只存「与默认不同」的键，作业数据（截取/分段/
+        轨迹/遮罩形状…见 _PRESET_EXCLUDE_KEYS）还整批排除 ⇒ 加载预设时这些键缺失，
+        set_settings 回落到硬编码兜底，页面会残留混合态。这里直接吃 default_settings
+        （create_widgets 之后的启动快照，键齐全），整页回到确定态。
+
+        不动输入 / 输出：输入素材、输出目录、输出后缀、自定义名称保持当前值
+        （与 C 版「恢复默认参数（不动输入 / 输出）」同语义）。
+        其余全清：编码 / 滤镜 / 截取 / 分段 / 轨迹 / 遮罩形状 / 末端处理，以及
+        水印与文字水印（load_settings_into_ui 刻意不碰水印，这里单独还原）。
+        """
+        _keep_out = (self.output_dir.get(), self.output_suffix.get(),
+                     self.custom_output_name.get())
+        _undo_snap = self._build_convert_state_dict()
+        _defaults = copy.deepcopy(self.default_settings)
+        # 水印 / 文字水印：load_settings_into_ui 刻意不碰（主预设不覆盖水印），
+        # 但「恢复所有」必须清 ⇒ 走撤销/导入项目同一条 _restore_watermark_state。
+        _restore_watermark_state(self, _defaults)
+        self.load_settings_into_ui(_defaults)
+        # load_settings_into_ui 会写这三项（预设缺失键时甚至清成 ""），复位后再贴回来
+        self.output_dir.set(_keep_out[0])
+        self.output_suffix.set(_keep_out[1])
+        self.custom_output_name.set(_keep_out[2])
+        self.update_command_preview()       # 贴回输出三项后再刷一次
+        _after_snap = self._build_convert_state_dict()
+        self._push_history("convert", _("恢复默认参数"),
+                           lambda: self._restore_convert_state_dict(copy.deepcopy(_undo_snap)),
+                           lambda: self._restore_convert_state_dict(copy.deepcopy(_after_snap)))
+        self._append_info_ui(_("[预设] 已恢复默认参数（不动输入 / 输出）"))
+
     def delete_preset(self):
         preset_name = self.preset_name.get()
         if alert_if(not preset_name, _("警告"), _("请先选择一个预设")):
@@ -63399,6 +63623,10 @@ class FFmpegBatchGUI:
         self.add_task(input_path)
 
     def update_task_list(self):
+        # 批量入队期间跳过整表重建：由批量出口 / 合并刷新统一补一次。
+        # 30+ 素材逐个 add_task 时，不抑制会变成 O(N²) 次 Treeview delete/insert。
+        if getattr(self, "_task_list_batch", 0) > 0:
+            return
         for item in self.task_tree.get_children():
             self.task_tree.delete(item)
     
@@ -63473,38 +63701,88 @@ class FFmpegBatchGUI:
                 err_display[:100]
             ), tags=row_tags)
 
+    def _schedule_task_list_refresh(self):
+        """后台回写（预检 / 自动去黑边）合并刷新：200ms 内的多次只整表重建一次。"""
+        if getattr(self, "_task_list_refresh_after_id", None):
+            return
+        try:
+            self._task_list_refresh_after_id = self.root.after(200, self._flush_task_list_refresh)
+        except Exception:
+            pass  # 窗口销毁中，静默丢弃
+
+    def _flush_task_list_refresh(self):
+        self._task_list_refresh_after_id = None
+        if getattr(self, "_task_list_batch", 0) > 0:
+            return  # 批量入口退出时会统一刷，这里不重复
+        self.update_task_list()
+
     # ---------- 入队预检 ----------
     def _enqueue_precheck(self, task):
-        """任务入队后挂后台预检：不阻塞入队，结果经 root.after 回主线程刷新"""
+        """任务入队后挂后台预检：不阻塞入队，结果经 root.after 回主线程刷新。
+
+        2026-12-07：单线程 → 固定 N 个 daemon worker 并发消费（N = ffprobe_parallel，
+        默认 CPU-4，上限 32）。160 个素材的 ffprobe 从串行约 6s 降到约 1s；worker 统一
+        走 _get_cached_stream_info，探测结果写回缓存，后续命令构建/预览 0 次重复探测。
+        """
         if task.is_custom:
             return  # 自定义命令任务不套用规则
         self._precheck_queue.put(task)
-        if self._precheck_thread is None or not self._precheck_thread.is_alive():
-            self._precheck_thread = threading.Thread(target=self._precheck_worker, daemon=True)
-            self._precheck_thread.start()
+        with self._precheck_lock:
+            alive = sum(1 for t in self._precheck_threads if t.is_alive())
+            try:
+                target = max(1, min(int(self.ffprobe_parallel.get()), 32))
+            except Exception:
+                target = 8
+            for _ in range(target - alive):
+                th = threading.Thread(target=self._precheck_worker, daemon=True)
+                th.start()
+                self._precheck_threads.append(th)
 
     def _precheck_worker(self):
         """预检守护线程：顺序消费队列，只跑 ffprobe，不碰任何 UI"""
         while True:
             task = self._precheck_queue.get()
             try:
-                probe = ffprobe_json(self.ffprobe_cmd, task.input)
+                # 走缓存（path+mtime）：批量入队时同步路径已跳过 probe，这里首次探测后
+                # 写回缓存；后续命令构建 / 预览 / 队列执行直接命中，每文件总共 1 次 ffprobe。
+                probe = self._get_cached_stream_info(task.input)
                 results = precheck_task_rules(probe, task.settings, task.output)
                 est_text = estimate_output_size_text(task.settings, probe)  # #4 顺手算（probe 已带时长）
             except Exception as e:
+                probe = None
                 results = [("bad", _("预检异常: {0}").format(e))]
                 est_text = ""
             try:
-                self.root.after(0, self._on_precheck_done, task, results, est_text)
+                self.root.after(0, self._on_precheck_done, task, results, est_text, probe)
             except Exception:
                 pass  # 窗口已销毁（程序退出中），静默丢弃
 
-    def _on_precheck_done(self, task, results, est_text=""):
-        """预检结果回写（主线程）：红/黄命中写日志；顺带落大小预估并刷新列表"""
+    def _on_precheck_done(self, task, results, est_text="", probe=None):
+        """预检结果回写（主线程）：红/黄命中写日志；顺带落大小预估并刷新列表。
+
+        probe：预检探到的流信息（可选）。批量入队时同步 _warn_bitdepth_break 被跳过，
+        这里用同一份 probe 补位深提示，避免功能丢失。
+        """
         if task not in self.tasks:
             return  # 预检期间任务已被移除
         task.precheck = results
         task.precheck_done = True
+        # 位深提示（批量路径跳过同步探测后在此补）：每个文件只打一条
+        if probe:
+            try:
+                _pf = str(task.settings.get("pix_fmt", "") or "").strip()
+                if (not task.settings.get("only_audio", False)
+                        and task.settings.get("pix_fmt_enabled", False)
+                        and _pf and not _is_10bit_pix_fmt(_pf)
+                        and not (task.settings.get("enhance") or {}).get("tonemap_enabled", False)):
+                    _src = next((s.get("pix_fmt") for s in probe.get("streams", [])
+                                 if s.get("codec_type") == "video"), None)
+                    if _is_10bit_pix_fmt(_src):
+                        self._log_once(
+                            ("bitdepth", normalize_path(task.input)),
+                            _('[像素格式] {0}: 源是 {1}（10bit），当前指定 {2} 会压成 8bit（色彩标记仍写进输出）').format(os.path.basename(task.input), _src, _pf))
+            except Exception:
+                pass
         if est_text:
             task.size_estimate = est_text
             self._append_info_ui(_("[预估] {0}: 预计输出{1}（码率模式）").format(os.path.basename(task.input), est_text))
@@ -63515,7 +63793,7 @@ class FFmpegBatchGUI:
                 mark = "⛔" if lv == "bad" else "⚠"
                 self._append_info_ui(_("[预检] {0} {1}: {2}").format(mark, name, txt))
         if hits or est_text:
-            self.update_task_list()
+            self._schedule_task_list_refresh()
 
     # ================== 入队自动去黑边（仅转换页队列） ==================
     def _auto_crop_one_task(self, task):
@@ -63531,39 +63809,48 @@ class FFmpegBatchGUI:
         if not getattr(self, "ffmpeg_cmd", None):
             return
 
+        # 并发上限（2026-12-07）：一次拖 160 个素材会起 160 个线程、每个各跑一个
+        # ffmpeg cropdetect，CPU/磁盘争抢命中注定时会把界面拖成「一下一下卡」。
+        # 这里用信号量限流（最多 4 个同时在检测，其余排队），回写与文案一字不改。
+        sem = getattr(self, "_auto_crop_sem", None)
+        if sem is None:
+            sem = threading.Semaphore(4)
+            self._auto_crop_sem = sem
+
         def worker():
-            try:
-                res = detect_crop(self.ffmpeg_cmd, task.input, timeout=15)
-                if not res:
-                    return
-                w, h, x, y = res
-
-                def apply():
-                    # 任务可能已被移除 / 开关被取消 → 丢弃回写
-                    if task not in self.tasks:
-                        return
-                    if not self.auto_crop_queue_enabled.get():
-                        return
-                    # 无条件覆盖：先清掉可能从模板继承来的动态裁剪/手动裁剪，再写检测结果
-                    task.settings["crop_pos_enabled"] = False
-                    task.settings["crop_enabled"] = True
-                    task.settings["crop_width"] = str(w)
-                    task.settings["crop_height"] = str(h)
-                    task.settings["crop_left"] = str(x)
-                    task.settings["crop_top"] = str(y)
-                    with suppress(Exception):
-                        task.cmd = self.generate_ffmpeg_command(
-                            task.input, task.output, task.settings, task)
-                    self.update_task_list()
-                    self._append_info_ui(
-                        _('[批量去黑边] {0} -> crop={1}:{2}:{3}:{4}').format(os.path.basename(task.input), w, h, x, y))
-
-                self.root.after(0, apply)
-            except Exception as e:
+            with sem:
                 try:
-                    self.root.after(0, lambda: self._append_info_ui(_('[批量去黑边] 出错: {0}').format(e)))
-                except Exception:
-                    pass  # 窗口已销毁（程序退出中），静默丢弃
+                    res = detect_crop(self.ffmpeg_cmd, task.input, timeout=15)
+                    if not res:
+                        return
+                    w, h, x, y = res
+
+                    def apply():
+                        # 任务可能已被移除 / 开关被取消 → 丢弃回写
+                        if task not in self.tasks:
+                            return
+                        if not self.auto_crop_queue_enabled.get():
+                            return
+                        # 无条件覆盖：先清掉可能从模板继承来的动态裁剪/手动裁剪，再写检测结果
+                        task.settings["crop_pos_enabled"] = False
+                        task.settings["crop_enabled"] = True
+                        task.settings["crop_width"] = str(w)
+                        task.settings["crop_height"] = str(h)
+                        task.settings["crop_left"] = str(x)
+                        task.settings["crop_top"] = str(y)
+                        with suppress(Exception):
+                            task.cmd = self.generate_ffmpeg_command(
+                                task.input, task.output, task.settings, task)
+                        self._schedule_task_list_refresh()
+                        self._append_info_ui(
+                            _('[批量去黑边] {0} -> crop={1}:{2}:{3}:{4}').format(os.path.basename(task.input), w, h, x, y))
+
+                    self.root.after(0, apply)
+                except Exception as e:
+                    try:
+                        self.root.after(0, lambda: self._append_info_ui(_('[批量去黑边] 出错: {0}').format(e)))
+                    except Exception:
+                        pass  # 窗口已销毁（程序退出中），静默丢弃
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -64016,6 +64303,17 @@ class FFmpegBatchGUI:
         self.root.after(0, self.update_task_list)
 
     def _append_info_ui(self, text: str):
+        # 批量入队期间（拖拽/右键一次上百个）只入缓冲，由分片循环按片冲刷。
+        # 原因（2026-12-07 实测，别再退回逐条 after）：add_task 每文件 3 条日志，
+        # 160 个 = 480 条；每条 append_info 都 insert + see(END)，see 触发 Text 全量
+        # 重排约 5ms ⇒ 光刷日志 2.4s，而且全排在 after(0) 里，批量「结束」后才集中卡。
+        # 缓冲＋整片一次 insert/see 后，同样 480 条只花 ~10ms，文案与条数都不变。
+        # 限主线程：后台预检/去黑边线程的日志必须仍走 after，不能直接碰控件。
+        _buf = getattr(self, "_batch_log_buffer", None)
+        if (_buf is not None and getattr(self, "_task_list_batch", 0) > 0
+                and threading.current_thread() is threading.main_thread()):
+            _buf.append(text)
+            return
         self.root.after(0, lambda: self.append_info(text))
 
     def _log_alpha_once(self, key, text):
@@ -65776,12 +66074,17 @@ class FFmpegBatchGUI:
         _btn_ext_video = ttk.Button(btn_frame, text=_("添加外部视频（画中画/串行）"), 
             command=self.merge_add_external_video)
         _btn_ext_video.pack(side=tk.LEFT, padx=2)
+        # 右键批量入口挂在这个按钮上：按钮语义本身就是画中画/串行 ⇒ 普通模式天然屏蔽
+        # （handler 与左键同一门控，未勾模式直接提示、不弹菜单）。
+        _btn_ext_video.bind("<Button-3>", self._show_ext_video_context_menu)
         ToolTip(_btn_ext_video,
-                _("给当前列表追加一段外部素材（视频或图片都可选）：\n"
+                _("给当前列表追加外部素材（视频/图片/音频/字幕，**可多选**）：\n"
                 "• 画中画：作为叠加在画面上的子视频 / 图片水印；\n"
                 "• 串行合并：作为串联的一段（图片按「显示时长」显示，默认 10 秒，\n"
                 "  可在该轨道的编辑窗「截取片段」页改，或用「一键统一时长(all)」批量改）。\n"
-                "两种模式都不勾选时会提示先勾一个。"),
+                "两种模式都不勾选时会提示先勾一个。\n\n"
+                "【右键 · 添加文件夹…】递归扫描整个目录，与把文件夹拖进窗口同一条路径；\n"
+                "  普通模式下右键不弹菜单。"),
                 wraplength=460)
 
         # （「时间分配总览」只面向画中画模式 → 不放这里，收在轨道列表右键菜单里，
@@ -66030,7 +66333,7 @@ class FFmpegBatchGUI:
         btn_copy.pack(side=tk.LEFT, padx=5)
         # 左键=复制；右键=菜单（打开命令编辑器：树形铺平 + 编辑 + 内部运行，突破 cmd.exe 8191）
         btn_copy.bind("<Button-3>", lambda e: self._merge_copy_command_right_menu())
-        ToolTip(btn_copy, _("左键：复制命令\n右键：打开命令编辑器（树形编辑 / 内部运行 / 管道预览）"),
+        ToolTip(btn_copy, _("左键：复制命令\n右键：打开命令编辑器 / 滤镜库"),
                 wraplength=320)
 
         preview_frame = ttk.LabelFrame(parent, text=_("即将执行的命令预览"), padding="0")
@@ -70943,16 +71246,25 @@ class FFmpegBatchGUI:
     
 
     def merge_add_external_video(self):
+        """左键「添加外部视频」：多选，落点/过滤/音频询问与拖拽完全同一路径。
+
+        原单选路径 `_add_pip_video` / `_add_concat_video` 不再由本按钮调用（保留函数，
+        别处可能引用）；多选一律走 `_merge_add_paths`，与拖拽/右键文件夹同一入口。
+        """
+        if not (self.pip_enabled.get() or self.concat_enabled.get()):
+            messagebox.showinfo(_("提示"), _("请先勾选「串行合并」或「启用画中画」"))
+            return
+        paths = filedialog.askopenfilenames(
+            title=_("添加外部素材（可多选，画中画/串行）"),
+            filetypes=media_filetypes(include_audio=True, include_subtitle=True))
+        if not paths:
+            return
+        paths = [normalize_path(p) for p in paths]
+
         # ⚠️ 撤销快照：添加视频/图片轨道前拍整页状态，添加后登记
         #    （取消选择则前后一致，_undo_snap != _after_snap 守卫不入栈）
         _undo_snap = self._build_merge_state_dict()
-        if self.concat_enabled.get():
-            self._add_concat_video()
-        elif self.pip_enabled.get():
-            self._add_pip_video()
-        else:
-            messagebox.showinfo(_("提示"), _("请先勾选「串行合并」或「启用画中画」"))
-            return
+        self._merge_add_paths(paths)
         _after_snap = self._build_merge_state_dict()
         if _undo_snap != _after_snap:
             self._push_history("merge", _("添加视频/图片"),
@@ -81182,6 +81494,11 @@ class FFmpegBatchGUI:
         menu.add_command(label=_("竖屏：点缩放行最右「⇄」交换宽高值"), state="disabled")
         menu.add_command(label=_("再选「高度(宽度自动)」或「宽度(高度自动)」即可转换分辨率方向"),
                          state="disabled")
+        # 2026-12-07 用户：参数预设只存「与默认不同」的键、作业数据整批排除，
+        # 加载预设后页面残留混合态 ⇒ 需要一个「整页回默认」的出口，放在菜单最末。
+        menu.add_separator()
+        menu.add_command(label=_("恢复默认参数（不动输入 / 输出）"),
+                         command=self.restore_default_settings)
         with suppress(Exception):
             menu.post(self.root.winfo_pointerx(), self.root.winfo_pointery())
 
@@ -86439,32 +86756,14 @@ class FFmpegBatchGUI:
     
         if current_tab == 0:
             # 转码标签页：添加到任务队列
-            # 视频 + 图片都入队（图片当主视频转），清单统一走 _MEDIA_DROP_EXTS
-            video_exts = _MEDIA_DROP_EXTS
-            for item in files:
-                if os.path.isfile(item):
-                    # 如果是视频文件，直接添加
-                    if os.path.splitext(item)[1].lower() in video_exts:
-                        self.add_task(item, auto_crop=True)
-                    else:
-                        self._append_info_ui(_('忽略非视频文件: {0}').format(os.path.basename(item)))
-                elif os.path.isdir(item):
-                    # 如果是目录，递归扫描所有视频文件
-                    self._append_info_ui(_('扫描目录: {0}').format(item))
-                    for root_dir, _unused, filenames in os.walk(item):
-                        for filename in filenames:
-                            file_path = normalize_path(os.path.join(root_dir, filename))
-                            if os.path.splitext(file_path)[1].lower() in video_exts:
-                                self.add_task(file_path, auto_crop=True)
-                    self._append_info_ui(_('目录扫描完成: {0}').format(item))
-                else:
-                    self._append_info_ui(_('忽略无效路径: {0}').format(item))
+            # 🔴 右键「添加文件 / 添加文件夹」必须走同一个入口 —— 多选、递归、
+            #    _MEDIA_DROP_EXTS 过滤、日志文案只有一份，否则两种加法必然慢慢分叉。
+            self._convert_add_paths(files)
         else:
-            # 封装/合并标签页的处理保持不变
-            if self.pip_enabled.get():
-                self._handle_drop_pip_mode(files)
-            elif self.concat_enabled.get():
-                self._handle_drop_concat_mode(files)
+            # 封装/合并标签页：画中画/串行走公共入口（右键「添加文件·添加文件夹」共用），
+            # 普通模式仍是原来的批量/单文件入口，绝不并入。
+            if self.pip_enabled.get() or self.concat_enabled.get():
+                self._merge_add_paths(files)
             else:
                 if len(files) >= 2:
                     self.merge_handle_batch_dropped(files)
@@ -86472,6 +86771,177 @@ class FFmpegBatchGUI:
                     for file in files:
                         if os.path.exists(file):
                             self.merge_handle_dropped_file(file)
+
+    def _merge_add_paths(self, paths):
+        """封装页画中画/串行添加素材的唯一入口（拖拽 /「添加外部视频」右键共用）。
+
+        分派顺序与优先级逐字照原 on_files_dropped：画中画优先于串行。
+        目录递归交给 _handle_drop_*_mode 里的 _expand_files_and_folders，
+        这里不做二次过滤/排序，避免两种加法慢慢分叉。
+        """
+        if self.pip_enabled.get():
+            self._handle_drop_pip_mode(paths)
+        elif self.concat_enabled.get():
+            self._handle_drop_concat_mode(paths)
+
+    def _merge_pick_folder(self):
+        """「添加外部视频」右键「添加文件夹…」：递归扫描，语义与拖拽文件夹相同。"""
+        if not (self.pip_enabled.get() or self.concat_enabled.get()):
+            messagebox.showinfo(_("提示"), _("请先勾选「串行合并」或「启用画中画」"))
+            return
+        folder = filedialog.askdirectory(title=_("选择要添加的文件夹（递归扫描）"))
+        if not folder:
+            return
+        folder = normalize_path(folder)
+        self._append_info_ui(_("右键添加 1 个文件夹到封装列表"))
+        self._merge_add_paths([folder])
+
+    def _show_ext_video_context_menu(self, event):
+        """「添加外部视频（画中画/串行）」按钮右键：普通模式静默不弹菜单（天然屏蔽）。
+
+        不额外弹提示框——左键在普通模式已有提示，右键靠按钮语义自然不可用，
+        用法说明放在 tooltip 里。
+        """
+        if not (self.pip_enabled.get() or self.concat_enabled.get()):
+            return "break"
+        menu = tk.Menu(self.root, tearoff=0)
+        # 「添加文件…」已并入左键多选（少一个入口）；右键只留目录递归这一种左键做不到的事。
+        menu.add_command(label=_("添加文件夹…（递归扫描）"), command=self._merge_pick_folder)
+        menu.post(event.x_root, event.y_root)
+        return "break"
+
+    def _convert_add_paths(self, paths):
+        """转换页批量添加的唯一入口（拖拽 / 右键「添加文件·添加文件夹」共用）。
+
+        与原先 on_files_dropped 的转换页分支逐字同语义：视频 + 图片都入队
+        （图片当主视频转），清单用 _MEDIA_DROP_EXTS；目录递归扫描，非媒体与
+        无效路径只写日志、不弹窗。新增入口不许在这里改判定或顺序。
+
+        2026-12-07 批量入队优化（两轮实测的结论，别凭直觉再改）：
+          · 整批只整表重建一次（原来每个 add_task 都刷，30 个素材 = 465 次 delete/insert）；
+          · 入队改**分片**执行（见 `_convert_batch_step`）：160 个素材的同步逻辑实测
+            224ms、整表 19ms，一口气跑完就是肉眼可见的「主窗口不响应」；
+          · 日志按片合并冲刷（见 `_append_info_ui` 的缓冲分支）：逐条 `append_info`
+            自带 `see(END)`，单条约 5ms，480 条 = 2.4s —— 这才是「卡一秒多」的真凶。
+
+        ⚠️ 归集阶段的日志（扫描目录/忽略xxx）先于所有「已添加任务」行写出；素材的
+        入队顺序与遍历顺序仍逐字未变。切片只改变「什么时候写日志/什么时候刷新列表」。
+        """
+        video_exts = _MEDIA_DROP_EXTS
+        files = []
+        for item in paths:
+            if os.path.isfile(item):
+                if os.path.splitext(item)[1].lower() in video_exts:
+                    files.append(item)
+                else:
+                    self._append_info_ui(_('忽略非视频文件: {0}').format(os.path.basename(item)))
+            elif os.path.isdir(item):
+                self._append_info_ui(_('扫描目录: {0}').format(item))
+                for root_dir, _unused, filenames in os.walk(item):
+                    for filename in filenames:
+                        file_path = normalize_path(os.path.join(root_dir, filename))
+                        if os.path.splitext(file_path)[1].lower() in video_exts:
+                            files.append(file_path)
+                self._append_info_ui(_('目录扫描完成: {0}').format(item))
+            else:
+                self._append_info_ui(_('忽略无效路径: {0}').format(item))
+        if not files:
+            return
+        if getattr(self, "_convert_batch_files", None) is not None:
+            # 上一批还在分片：并进同一批，不另起一轮（否则两套 _convert_batch_pos 互相覆盖）
+            self._convert_batch_files.extend(files)
+            return
+        self._convert_batch_files = files
+        self._convert_batch_pos = 0
+        self._batch_log_buffer = []
+        self._task_list_batch += 1
+        self.root.after(0, self._convert_batch_step)
+
+    def _convert_batch_step(self):
+        """分片入队：每片最多约 30ms，然后用 after(1) 把控制权交回事件循环。
+
+        为什么是 after(1) 而不是 update()：update() 会重入事件循环（用户此时再点一次
+        「添加」就会嵌套跑第二遍），after(1) 让主循环正常处理点击/拖动/切页，无重入风险。
+        """
+        files = getattr(self, "_convert_batch_files", None)
+        if files is None:
+            return
+        try:
+            deadline = time.perf_counter() + 0.030
+            while self._convert_batch_pos < len(files):
+                item = files[self._convert_batch_pos]
+                self._convert_batch_pos += 1
+                self.add_task(item, auto_crop=True)
+                if time.perf_counter() >= deadline:
+                    break
+        except Exception:
+            import traceback
+            self._append_info_ui(_("批量添加中断: ") + traceback.format_exc())
+            self._convert_batch_finish()
+            return
+        self._flush_batch_log()
+        if self._convert_batch_pos < len(files):
+            try:
+                self.root.after(1, self._convert_batch_step)
+            except Exception:
+                self._convert_batch_finish()   # 窗口销毁中
+            return
+        self._convert_batch_finish()
+
+    def _convert_batch_finish(self):
+        """分片收口：归零计数 → 冲刷剩余日志 → 整表重建一次（等价原 finally 语义）。"""
+        self._convert_batch_files = None
+        self._task_list_batch = max(0, self._task_list_batch - 1)
+        self._flush_batch_log()
+        if self._task_list_batch > 0:
+            return
+        # 取消后台回写挂着的合并刷新，避免紧接着再重建一次
+        aid = getattr(self, "_task_list_refresh_after_id", None)
+        if aid:
+            with suppress(Exception):
+                self.root.after_cancel(aid)
+            self._task_list_refresh_after_id = None
+        self._batch_log_buffer = None
+        self.update_task_list()
+
+    def _flush_batch_log(self):
+        """把批量期间缓冲的日志一次写进信息区。
+
+        等价于逐条 `append_info`，但整片只 `insert` + `see(END)` 各一次：Text 的
+        `see` 会触发全量重排，逐条调用的开销（实测 480 条 2.4s）全在这里省掉。
+        文案、条数、顺序都不变；异常时最坏只是这一片日志丢失，不影响入队。
+        """
+        buf = getattr(self, "_batch_log_buffer", None)
+        if not buf:
+            return
+        lines = "\n".join(buf) + "\n"
+        buf.clear()
+        try:
+            self.info_text.insert(tk.END, lines)
+            self._trim_text(self.info_text, self.info_max_lines.get())
+            self.info_text.see(tk.END)
+        except Exception:
+            pass
+
+    def _convert_pick_files(self):
+        """任务列表右键「添加文件…」：可多选，落点/过滤与拖拽完全相同。"""
+        paths = filedialog.askopenfilenames(
+            title=_("添加文件到任务队列（可多选）"),
+            filetypes=media_filetypes())
+        if not paths:
+            return
+        paths = [normalize_path(p) for p in paths]
+        self._append_info_ui(_('右键添加 {0} 个文件/文件夹').format(len(paths)))
+        self._convert_add_paths(paths)
+
+    def _convert_pick_folder(self):
+        """任务列表右键「添加文件夹…」：递归扫描，语义与把文件夹拖进窗口相同。"""
+        folder = filedialog.askdirectory(title=_("选择要添加的文件夹（递归扫描）"))
+        if not folder:
+            return
+        folder = normalize_path(folder)
+        self._append_info_ui(_("右键添加 1 个文件/文件夹"))
+        self._convert_add_paths([folder])
 
     def on_input_drop(self, event):
         """拖放到输入文件框：设置输入文件，并自动设置输出目录"""
@@ -87694,10 +88164,35 @@ class FFmpegBatchGUI:
                               preview_core_cb=self._time_preview_pipe_current,
                               page="transcode")
 
+    def _open_filter_browser(self):
+        """「复制命令」右键 → 滤镜库（唯一实例；复用命令编辑器配套窗）。
+
+        2026-12-05 用户点名：转码页/封装页「复制命令」右键都要能开滤镜库。
+        `FilterBrowserWindow` 本就是命令编辑器的配套独立窗（只产文本、不写回），
+        构造只依赖 master + app.ffmpeg_cmd / _append_info_ui —— 主窗两者都有，
+        所以这里直开、**不必先开命令编辑器**，与编辑器工具栏那个入口同一份实现。
+        """
+        w = getattr(self, "_filter_win", None)
+        if w is not None:
+            with suppress(Exception):
+                if w.win.winfo_exists():
+                    w.win.deiconify()
+                    w.win.lift()
+                    w.win.focus_force()
+                    return
+        try:
+            self._filter_win = FilterBrowserWindow(
+                self.root, self,
+                on_close=lambda: setattr(self, "_filter_win", None))
+        except Exception as e:
+            with suppress(Exception):
+                self._append_info_ui(_("[滤镜库] 打开失败：%s: %s\n")
+                                     % (type(e).__name__, e))
+
     def _cmd_preview_right_menu(self, copy_cb, open_cb):
         """「复制命令」按钮的右键菜单 —— **转码页 / 封装页共用**（2026-10-13）。
 
-        左键仍然是复制；右键给出「打开命令编辑器」，这样不必新增第三个按钮挤占底栏。
+        左键仍然是复制；右键给出「打开命令编辑器」+「滤镜库」，这样不必新增按钮挤占底栏。
         范式同 `_transcode_preview_right_menu`：`tk.Menu` + `post()` 到鼠标当前位置
         （用 `winfo_pointerxy()` 而非事件坐标，键盘触发时也能落在光标处）。
 
@@ -87708,6 +88203,7 @@ class FFmpegBatchGUI:
         menu.add_separator()
         menu.add_command(label=_("打开命令编辑器（树形 · 可编辑 · 内部运行）"),
                          command=open_cb)
+        menu.add_command(label=_("滤镜库"), command=self._open_filter_browser)
         x = self.root.winfo_pointerx()
         y = self.root.winfo_pointery()
         menu.post(x, y)
@@ -88992,41 +89488,62 @@ class FFmpegBatchGUI:
     
 
     def _show_task_context_menu(self, event):
-        """显示任务列表的右键菜单"""
-        # 获取点击位置的行
+        """显示任务列表的右键菜单。
+
+        2026-12-06 起**空白区也弹菜单**：原先 `if not item: return` 让右键空白处
+        什么都没有，批量添加入口没法够到。
+        """
         item = self.task_tree.identify_row(event.y)
         if not item:
+            self._popup_task_context_menu(event.x_root, event.y_root, None)
             return
-        
+
         # 如果点击的行未被选中，则选中它（支持多选，但点击时通常只选一个）
         if item not in self.task_tree.selection():
             self.task_tree.selection_set(item)
-        
-        # 创建菜单
+        self._popup_task_context_menu(event.x_root, event.y_root, item)
+
+    def _popup_task_context_menu(self, x, y, item):
+        """真正建菜单；item=None 表示右键点在空白区。
+
+        「添加文件… / 添加文件夹…」在**空白区与行上都放**（用户 2026-12-06 拍板），
+        且固定排在最前；两者都只开对话框，路径交给 `_convert_add_paths` ——
+        与拖拽同一个入口、同一份过滤/递归/日志口径。
+        """
         menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label=_("用命令模板更新任务"), command=self._sync_tasks_from_current_settings)
-        menu.add_command(label=_("用命令模板更新全部任务"),
-                         command=lambda: self._sync_tasks_from_current_settings(apply_all=True))
-        menu.add_command(label=_("应用当前水印到选中任务"), command=self._apply_watermark_to_tasks)
-        menu.add_command(label=_("应用当前水印到全部任务"),
-                         command=lambda: self._apply_watermark_to_tasks(apply_all=True))
+        # 括号＝静态说明「复用设置区模板」：添加的任务用当前设置区模板建，
+        # 不是「当前设置区模板」的另一种入口；数量是添加后才知道的，不塞进菜单。
+        menu.add_command(label=_("添加文件…"), command=self._convert_pick_files,
+                         accelerator=_("（复用设置区模板）"))
+        menu.add_command(label=_("添加文件夹…"), command=self._convert_pick_folder,
+                         accelerator=_("（复用设置区模板）"))
         menu.add_separator()
-        menu.add_command(label=_("移除选中任务"), command=self.remove_selected_tasks)
-        menu.add_command(label=_("清空全部任务"), command=self.clear_all_tasks)
-        menu.add_command(label=_("清空已完成/失败任务"), command=self.clear_finished_tasks)
-        menu.add_command(label=_("停止队列"), command=self.stop_queue)
-        menu.add_command(label=_("预览选中任务"), command=self.preview_selected_task)
-        menu.add_command(label=_("预览选中任务(快照)"), command=lambda: self.preview_selected_task(with_snapshot=True))
-        menu.add_command(label=_("查看媒体信息"), command=lambda: self._show_task_media_info(item))
-        menu.add_command(label=_("查看频谱"), command=lambda: self._show_task_spectrum(item))
-        menu.add_command(label=_("创建缩略图"), command=self._contact_sheet_selected_task)
+        if item is not None:
+            menu.add_command(label=_("用命令模板更新任务"), command=self._sync_tasks_from_current_settings)
+            menu.add_command(label=_("用命令模板更新全部任务"),
+                             command=lambda: self._sync_tasks_from_current_settings(apply_all=True))
+            menu.add_command(label=_("应用当前水印到选中任务"), command=self._apply_watermark_to_tasks)
+            menu.add_command(label=_("应用当前水印到全部任务"),
+                             command=lambda: self._apply_watermark_to_tasks(apply_all=True))
+            menu.add_separator()
+            menu.add_command(label=_("移除选中任务"), command=self.remove_selected_tasks)
+            menu.add_command(label=_("清空全部任务"), command=self.clear_all_tasks)
+            menu.add_command(label=_("清空已完成/失败任务"), command=self.clear_finished_tasks)
+            menu.add_command(label=_("停止队列"), command=self.stop_queue)
+            menu.add_command(label=_("预览选中任务"), command=self.preview_selected_task)
+            menu.add_command(label=_("预览选中任务(快照)"), command=lambda: self.preview_selected_task(with_snapshot=True))
+            menu.add_command(label=_("查看媒体信息"), command=lambda: self._show_task_media_info(item))
+            menu.add_command(label=_("查看频谱"), command=lambda: self._show_task_spectrum(item))
+            menu.add_command(label=_("创建缩略图"), command=self._contact_sheet_selected_task)
+        else:
+            # 空白区只给整表级动作（对齐 C 版 queue_menu 的空白区口径），
+            # 不摆任何依赖选中行的项，避免出现点了没反应的假入口。
+            menu.add_command(label=_("清空全部任务"), command=self.clear_all_tasks)
+            menu.add_command(label=_("清空已完成/失败任务"), command=self.clear_finished_tasks)
+            menu.add_command(label=_("停止队列"), command=self.stop_queue)
         menu.add_separator()
         menu.add_command(label=_("恢复列宽"), command=self.reset_task_tree_columns)
-
-
-
-        # 弹出菜单
-        menu.post(event.x_root, event.y_root)
+        menu.post(x, y)
     
     def _sync_tasks_from_current_settings(self, apply_all=False):
         """将选中（或全部，apply_all=True）任务的设置同步为当前界面参数（保留或更新输出目录）"""
@@ -89292,7 +89809,9 @@ class FFmpegBatchGUI:
                 "• 编码速度档：写入「编码预设」+ 质量值（CRF / CQ / Global Quality）\n"
                 "• 硬件加速档：切换编码器、硬件解码与滤镜加速\n"
                 "• 缩放高度：启用缩放并写入指定高度（宽度自动）\n"
-                "点哪项只写哪项，不改其它参数。"),
+                "点哪项只写哪项，不改其它参数。\n"
+                "• 恢复默认参数（菜单最末）：整页回到启动默认，\n"
+                "  连截取 / 分段 / 轨迹 / 水印一起清掉，只留输入与输出路径。"),
                 wraplength=420)
     
         # 预设框架
@@ -89445,7 +89964,7 @@ class FFmpegBatchGUI:
         btn1_copy.pack(side=tk.LEFT, padx=5)
         # 左键=复制；右键=菜单（打开命令编辑器：树形铺平 + 编辑 + 内部运行，突破 cmd.exe 8191）
         btn1_copy.bind("<Button-3>", lambda e: self._copy_command_right_menu())
-        ToolTip(btn1_copy, _("左键：复制命令\n右键：打开命令编辑器（树形编辑 / 内部运行 / 管道预览）"),
+        ToolTip(btn1_copy, _("左键：复制命令\n右键：打开命令编辑器 / 滤镜库"),
                 wraplength=320)
     
         # 命令预览
@@ -99608,7 +100127,12 @@ class FilterBrowserWindow:
         self._pairs = []          # 已选参数 [(k, v)]，顺序＝拼进串的顺序
         self._alias_groups = {}   # {参数名: [同义名…]}（`_fill_params` 里按块算）
         self._search_after = None
+        self._desc_menu = None
         self._ffmpeg = str(getattr(app, "ffmpeg_cmd", "") or "")
+        # 译文表在**开窗时**读一次（全量约 250KB / 20 个 JSON，几十毫秒）；
+        #   逐格显示走缓存。目录不存在＝还没翻译，正常状态，不报错。
+        with suppress(Exception):
+            cmd_filter_zh_reload()
 
         self.win = tk.Toplevel(master)
         self.win.title(_("滤镜库 —— 查参数 / 拼滤镜串 / 复制"))
@@ -99647,17 +100171,27 @@ class FilterBrowserWindow:
             row, textvariable=self.kind_var, state="readonly", width=10,
             values=(_("全部"), _("视频"), _("音频"), _("源/汇/混合")))
         self._kind_box.pack(side=tk.LEFT)
+        # 2026-12-04：「显示原文」默认**关**（有译文就看译文）。译文没装好 / 只译了一部分时
+        #   这一勾就能整表回英文 —— 不用去翻 `filter_doc_zh/` 删文件。
+        self.raw_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text=_("显示原文"), variable=self.raw_var,
+                        command=self._rerender_desc).pack(side=tk.LEFT, padx=(8, 0))
         # 每次输入都重排整表 ⇒ 防抖 120ms（577 行插完约几十毫秒，但按键连发会堆）
         self.q.trace_add("write", lambda *a: self._queue_filter())
         self._kind_box.bind("<<ComboboxSelected>>", lambda e: self._apply_filter())
 
-        ttk.Label(top, text=_("英文滤镜名或说明关键词，空格分隔取交集（例：blur gaussian）"),
+        ttk.Label(top, text=_("滤镜名或说明关键词（中英文都可以），空格分隔取交集（例：blur 高斯）"),
                   foreground="#666666").pack(fill=tk.X, pady=(2, 4))
 
         # 上下分栏：上=滤镜清单，下=参数表
         pane = ttk.Panedwindow(top, orient=tk.VERTICAL)
         pane.pack(fill=tk.BOTH, expand=True)
 
+        # 2026-12-04：两张表都用 grid，不用 pack。
+        #   pack 的槽位是**先到先得**：Treeview 先 pack 就按“列宽之和”要整整一格，
+        #   剩给滚动条的可能只有 6px（下表列宽合计 860 > 可用宽）⇒ 滚动条被裁成半条，
+        #   而且窗口拉小就彻底看不见。grid 里滚动条那列 weight=0 只吃自身宽度，
+        #   超宽由第 0 列（tree）自己裁 ⇒ 任何窗宽下滚动条都是完整的 17px。
         lf = ttk.Frame(pane)
         pane.add(lf, weight=2)
         self.list_tree = ttk.Treeview(
@@ -99665,14 +100199,16 @@ class FilterBrowserWindow:
             selectmode="browse")
         self.list_tree.heading("name", text=_("滤镜名"))
         self.list_tree.heading("kind", text=_("类型"))
-        self.list_tree.heading("desc", text=_("说明（ffmpeg 原文）"))
+        self.list_tree.heading("desc", text=_("说明"))
         self.list_tree.column("name", width=150, minwidth=90, stretch=False)
         self.list_tree.column("kind", width=56, minwidth=48, stretch=False)
         self.list_tree.column("desc", width=560, minwidth=200)
         _vs1 = ttk.Scrollbar(lf, orient=tk.VERTICAL, command=self.list_tree.yview)
         self.list_tree.configure(yscrollcommand=_vs1.set)
-        self.list_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        _vs1.pack(side=tk.RIGHT, fill=tk.Y)
+        lf.rowconfigure(0, weight=1)
+        lf.columnconfigure(0, weight=1)
+        self.list_tree.grid(row=0, column=0, sticky="nsew")
+        _vs1.grid(row=0, column=1, sticky="ns")
 
         pf = ttk.Frame(pane)
         pane.add(pf, weight=3)
@@ -99693,8 +100229,10 @@ class FilterBrowserWindow:
         self.param_tree.column("desc", width=380, minwidth=160)
         _vs2 = ttk.Scrollbar(pf, orient=tk.VERTICAL, command=self.param_tree.yview)
         self.param_tree.configure(yscrollcommand=_vs2.set)
-        self.param_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        _vs2.pack(side=tk.RIGHT, fill=tk.Y)
+        pf.rowconfigure(0, weight=1)
+        pf.columnconfigure(0, weight=1)
+        self.param_tree.grid(row=0, column=0, sticky="nsew")
+        _vs2.grid(row=0, column=1, sticky="ns")
         with suppress(Exception):
             # 已选参数：绿色底（和命令编辑器里的 outgrp 淡紫、ingrp 米绿都不撞）
             self.param_tree.tag_configure("picked", background="#d3f9d8")
@@ -99702,6 +100240,10 @@ class FilterBrowserWindow:
 
         self.list_tree.bind("<<TreeviewSelect>>", self._on_pick)
         self.param_tree.bind("<Double-1>", self._on_param_dclick)
+        # 原文怎么看的：勾「显示原文」整表回英文；单行要原样拿走走右键「复制原文」。
+        #   🔴 2026-12-04 用户定案：**不做悬停 tooltip**（鼠标一过就弹窗，碍眼）。
+        for _t in (self.list_tree, self.param_tree):
+            _t.bind("<Button-3>", self._on_desc_menu)
 
         # 结果区
         rf = ttk.LabelFrame(top, text=_("生成的滤镜串（只读，选中即可复制；双击参数行加入/移出）"),
@@ -99721,6 +100263,74 @@ class FilterBrowserWindow:
 
         self.status = tk.StringVar(value=_("正在读取滤镜清单…"))
         ttk.Label(top, textvariable=self.status, anchor=tk.W).pack(fill=tk.X, pady=(4, 0))
+
+    # ---------- 中文说明（批 0 地基，见 research/cmd-filter-picker/plan-zh-full.md）----------
+    def _disp(self, desc, filt="", opt=""):
+        """一行英文说明 → **这一帧该显示**的文本（勾了「显示原文」就原样英文）。
+
+        🔴 只影响显示，`_pairs` / `cmd_filter_build` 拿的永远是参数名与枚举名，与文案无关。
+        """
+        if self.raw_var.get():
+            return desc
+        return cmd_filter_zh_text(desc, filt, opt)
+
+    def _rerender_desc(self):
+        """切「显示原文」后整表重画。
+
+        🔴 不能只靠 `_apply_filter()` 里那次 `selection_set` 间接触发：`_on_pick`
+           发现名字没变就直接 return（防抖那条路径靠它防"点了自己跳走"），
+           所以参数表得显式重填一次。
+        """
+        self._apply_filter()
+        self._fill_params()
+        self._refresh_picked()
+
+    def _raw_desc_of(self, iid):
+        """行 iid → **英文原文**（列表取清单 desc / 参数取 desc_short / 枚举取枚举 desc）。"""
+        _m = re.match(r"^p(\d+)(?:c(\d+))?$", iid or "")
+        if not _m:
+            _nm = (iid or "")[2:]                    # 列表行 iid ＝ `f_<滤镜名>`
+            return next((x["desc"] for x in self._cat if x["name"] == _nm), "")
+        _pi = int(_m.group(1))
+        _opts = (self._cur_help or {}).get("opts") or []
+        if _pi >= len(_opts):
+            return ""
+        o = _opts[_pi]
+        if _m.group(2) is None:
+            return o["desc_short"] or o["desc"]
+        _en = o.get("enums") or []
+        _ci = int(_m.group(2))
+        return (_en[_ci].get("desc") or "") if _ci < len(_en) else ""
+
+    def _on_desc_menu(self, ev):
+        """右键「复制原文」：把这一行的英文说明原样拿走（译文看不出漏译时对账用）。"""
+        _t = ev.widget
+        _iid = _t.identify_row(ev.y)
+        if not _iid:
+            return
+        _raw = self._raw_desc_of(_iid)
+        if not _raw:
+            return
+        self._desc_menu = tk.Menu(_t, tearoff=0)
+        self._desc_menu.add_command(
+            label=_("复制原文"), command=lambda: self._copy_plain(_raw, _("原文")))
+        with suppress(Exception):
+            self._desc_menu.tk_popup(ev.x_root, ev.y_root)
+
+    def _copy_plain(self, s, what=""):
+        """🔴 统一走 `write_clipboard_safe`：Tk 的 clipboard_append 会把窗口登记成
+        惰性所有者，别的程序粘贴时要回调本进程 ⇒ 主线程卡住（见该函数注释）。
+
+        `what` 留空＝只报「已复制」（普通复制按钮）；给了就报「已复制<what>」。
+        ⚠️ 默认值必须是**空串**，不能是 `"原文"`：Multi 版这个默认值会被 `_()` 包住，
+           而函数默认参数是 `def` 时求值 ⇒ 语言包还没装载，英文界面会永久显示中文。
+        """
+        write_clipboard_safe(self.win, s or "")
+        _txt = s if len(s) <= 60 else s[:57] + "…"
+        if what:
+            self.status.set(_("已复制{0}：{1}").format(what, _txt))
+        else:
+            self.status.set(_("已复制：{0}").format(_txt))
 
     # ---------- 数据 ----------
     def _load_catalog(self):
@@ -99763,7 +100373,10 @@ class FilterBrowserWindow:
             if _kind == _("源/汇/混合") and it["kind"] not in ("s", "k", "m"):
                 continue
             if _kw:
-                hay = (it["name"] + " " + it["desc"]).lower()
+                # 双轨：名字 + 英文原文 + 中文译文。少了英文原文，译完之后搜 `gaussian`
+                #   一条都搜不到；少了译文，搜「高斯」同样搜不到。两轨都留才顺手。
+                hay = (it["name"] + " " + it["desc"] + " "
+                       + cmd_filter_zh_text(it["desc"], it["name"])).lower()
                 if not all(w in hay for w in _kw):
                     continue
             rows.append(it)
@@ -99782,10 +100395,12 @@ class FilterBrowserWindow:
         for it in rows:
             t.insert("", "end", iid="f_" + it["name"],
                      values=(it["name"], cmd_filter_kind_label(it["kind"]),
-                             it["desc"]))
-        self.status.set(_("共 %d 个滤镜，匹配 %d 个。") % (len(self._cat), len(rows))
-                        if not _kw else
-                        _("匹配 %d 个（关键词：%s）。") % (len(rows), " ".join(_kw)))
+                             self._disp(it["desc"], it["name"])))
+        _st = (_("共 %d 个滤镜，匹配 %d 个。") % (len(self._cat), len(rows))
+               if not _kw else
+               _("匹配 %d 个（关键词：%s）。") % (len(rows), " ".join(_kw)))
+        _zh = cmd_filter_zh_count()
+        self.status.set(_st + ("" if not _zh else _(" 中文说明 %d 条。") % _zh))
         # 选谁：**先保住已经选中的那一行**，它没了才退到第一条。
         #   🔴 防抖（`_queue_filter` 的 120ms after）会迟到 —— 用户刚点完某行，
         #   队列里那个 `_apply_filter` 才跑，如果这里无脑 `selection_set(第一条)`，
@@ -99858,15 +100473,19 @@ class FilterBrowserWindow:
         for i, o in enumerate(_opts):
             _iid = "p%d" % i
             _ds = o["desc_short"] or o["desc"]
+            # 🔴 译点在「别名后缀」之前：`（别名 x）` 是程序自己加的，进了 key 就永远查不到。
+            _ds = self._disp(_ds, (self._cur or {}).get("name", ""), o["name"])
             _al = self._alias_groups.get(o["name"])
             if _al:
-                _ds = _("%s（别名 %s）") % (_ds, " / ".join(_al))
+                _ds = ("%s (alias %s)" if self.raw_var.get()
+                       else _("%s（别名 %s）")) % (_ds, " / ".join(_al))
             t.insert("", "end", iid=_iid, text="",
                      values=(o["name"], o["type"], o["default"], o["rng"], _ds),
                      open=False)
             for j, e in enumerate(o.get("enums") or []):
                 t.insert(_iid, "end", iid="p%dc%d" % (i, j),
-                         values=(e["name"], e["value"], "", "", e.get("desc") or ""))
+                         values=(e["name"], e["value"], "", "",
+                                 self._disp(e.get("desc") or "")))
 
     def _default_value_of(self, o):
         """参数行的“双击默认值”：有 default 用 default；枚举没给默认用第一个枚举名；
@@ -99981,10 +100600,7 @@ class FilterBrowserWindow:
         if not s:
             self.status.set(_("还没有可复制的串（先在列表里选一个滤镜）。"))
             return
-        with suppress(Exception):
-            self.win.clipboard_clear()
-            self.win.clipboard_append(s)
-        self.status.set(_("已复制：%s") % (s if len(s) <= 70 else s[:67] + "…"))
+        self._copy_plain(s, "")
 
     def _on_close(self):
         with suppress(Exception):
@@ -101993,6 +102609,19 @@ class CommandTreeEditor:
                 #    否则 `[ v1 ]` 这种手误空白会被带回来（保位只管「哪一列」，不管「原文」）。
                 _new[_k] = ["".join(_ns[:_nl]), "".join(_ns[_nl:_nr]),
                             "".join(_ns[_nr:])]
+        # 🔴 2026-12-04：内容没变的格子**沿用旧对象**。
+        #   为什么非这样不可：`_fill_tree` 每次重画都会跑本方法，原来无条件把 `chains`
+        #   换成全新 list ⇒ **子链对象 id 每次都变** ⇒ `_reselect_chains` 按 id 找不回来
+        #   ⇒ 在 `-vf` / `-filter_complex` 的**子链行**上点「上移/下移」，选中直接消失
+        #   （用户实测原话：「只在 -vf 和 -filter_complex 里的选中行 移动时会丢失选中,
+        #   在其他部分的都能保持选中」）。顶层行对象本来就稳定，所以只有子链出这事。
+        #   ⚠️ 比较用 `_old`（已 list 化）⇒ 元素是 tuple 时转 list 后与 `_old` 相等，
+        #     返回值 `_new != _old` 不受影响，收敛自检照旧。
+        if len(_new) == len(_chs):
+            for _k in range(len(_new)):
+                if _new[_k] == _old[_k]:
+                    _o = _chs[_k]
+                    _new[_k] = _o if isinstance(_o, list) else list(_o)
         row["chains"] = _new
         row["sep"] = _sep
         row["value"] = _sep.join("".join(_c) for _c in _new)
@@ -104372,6 +105001,15 @@ class CommandTreeEditor:
                     self.tree.selection_set(*_gids)
                     self.tree.focus(_gids[0])
                     self.tree.see(_gids[0] if delta < 0 else _gids[-1])
+        # 🔴 2026-12-04 用户实测：「对选中行保持选中状态，这样上下移动，他有选中的颜色，
+        #   我就能看到他」。数据层选中一直是好的（`_reselect_*` 按对象身份恢复），
+        #   但**键盘焦点在「上移/下移」按钮上** ⇒ vista 主题把 Treeview 的选中画成
+        #   "非活动"浅灰，密集表里等于看不见，用户以为没锁住。
+        #   把焦点还给树，选中立刻用活动高亮（系统蓝）—— 这才是"锁定"。
+        #   ⚠️ 不影响连点：鼠标点击不依赖焦点；按钮的 `<Button-1>`（Alt 记录）先于
+        #   `command` 执行，本条在最后，抢不回它。
+        with suppress(Exception):
+            self.tree.focus_set()
         if _why:
             # ⚠️ 编辑器自己没有 `_append_info_ui`（那是主窗的方法）⇒ 必须走 `self.app`，
             #    写错成 `self.` 会被上面的 suppress 吞掉，日志静默丢失（本轮踩过）。
