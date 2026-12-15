@@ -39,7 +39,7 @@
    （以及它们共享的一批 `.dll`）；
 3. 把整个 `bin\` 或里面的文件，按下方「二、三种集中解压位置」放置即可。
 
-> 备选镜像：https://www.gyan.dev/ffmpeg/builds/（选 `ffmpeg-release-essentials.zip`）。
+> 备选镜像：https://www.gyan.dev/ffmpeg/builds/     （选 `ffmpeg-release-essentials.zip`）。
 > 两者二选一即可，无需重复下载。
 
 ---
