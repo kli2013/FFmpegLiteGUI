@@ -5054,7 +5054,7 @@ class PresetManager:
         "TEST 裁一半保留右边": {
             "vcodec": "libx265",
             "rate_control_type": "crf",
-            "crf_value": 25,
+            "crf_value": 30,
             "frame_rate_type": "keep",
             "frame_rate_custom": "24",
             "crop_enabled": True,
@@ -5066,7 +5066,7 @@ class PresetManager:
         "TEST 裁一半保留左边": {
             "vcodec": "libx265",
             "rate_control_type": "crf",
-            "crf_value": 25,
+            "crf_value": 30,
             "frame_rate_type": "keep",
             "frame_rate_custom": "24",
             "crop_enabled": True,
@@ -5078,7 +5078,7 @@ class PresetManager:
         "TEST 缩放 600宽": {
             "vcodec": "libx265",
             "rate_control_type": "crf",
-            "crf_value": 25,
+            "crf_value": 30,
             "frame_rate_type": "keep",
             "frame_rate_custom": "24",
             "scale_enabled": True,
@@ -5089,7 +5089,7 @@ class PresetManager:
         "TEST 横1920": {
             "vcodec": "libx265",
             "rate_control_type": "crf",
-            "crf_value": 25,
+            "crf_value": 30,
             "frame_rate_type": "custom",
             "frame_rate_custom": "30",
             "scale_enabled": True,
@@ -5100,7 +5100,7 @@ class PresetManager:
         "TEST 竖1920": {
             "vcodec": "libx265",
             "rate_control_type": "crf",
-            "crf_value": 25,
+            "crf_value": 30,
             "frame_rate_type": "custom",
             "frame_rate_custom": "30",
             "scale_enabled": True,
@@ -5164,7 +5164,7 @@ class PresetManager:
             "encoder": "libx265",
             "preset": "medium",
             "rate_control_type": "crf",
-            "crf_value": 24,
+            "crf_value": 29,
             "frame_rate_type": "keep",
             "frame_rate_custom": "30",
             "scale_enabled": True,
@@ -5176,7 +5176,7 @@ class PresetManager:
             "encoder": "libx265",
             "preset": "slow",
             "rate_control_type": "crf",
-            "crf_value": 22,
+            "crf_value": 27,
             "frame_rate_type": "keep",
             "frame_rate_custom": "30",
             "scale_enabled": True,
@@ -6434,6 +6434,31 @@ _NVENC_ENCODERS = ("h264_nvenc", "hevc_nvenc", "av1_nvenc")
 _NVENC_RC_MODES = ("auto", "constqp", "vbr", "cbr")
 _NVENC_MULTIPASS = ("auto", "disabled", "qres", "fullres")
 
+# ---------- 固定码率多遍 / 2-Pass 统一入口（2026-12-23） ----------
+# 四家族按「2-Pass 支持类型」分两档，与真机实测对齐（NVENC 用 FFmpeg 7.1.5）：
+#   file：libx264 / libx265 —— 真文件级 2-Pass，两条独立命令 + 统计文件；
+#         libx265 统一走 -x265-params pass=N:stats=<文件>（7.1 的 -pass 静默写 0 字节 stats）。
+#   fast：h264_nvenc / hevc_nvenc —— 单命令 -multipass qres；
+#         h264_qsv / hevc_qsv —— 单命令 -extbrc 1（软件码率控制，核显可用）；
+#         QSV 前瞻 -look_ahead_depth 40 拆成独立勾选（默认关，h264/hevc_qsv 均可勾，
+#         需显卡/驱动支持；本机核显 hevc_qsv 组合实测 rc=183，故默认不勾）。
+# 默认 off：不注入任何参数，旧设置/旧命令逐字不变。
+_MP_FILE_ENCODERS = ("libx264", "libx265")
+_MP_FAST_ENCODERS = ("h264_nvenc", "hevc_nvenc", "h264_qsv", "hevc_qsv")
+_MP_ALL_ENCODERS = _MP_FILE_ENCODERS + _MP_FAST_ENCODERS
+_MP_KIND_LABELS = (("文件级 2-Pass", "file"), ("快速多遍", "fast"))
+_MP_LABEL_TO_KIND = {lbl: kind for lbl, kind in _MP_KIND_LABELS}
+_MP_KIND_TO_LABEL = {kind: lbl for lbl, kind in _MP_KIND_LABELS}
+
+
+def _mp_kind_for_encoder(encoder: str) -> str:
+    """按编码器给出该家族可用的多遍类型（file / fast）；不支持返回空串。"""
+    if encoder in _MP_FILE_ENCODERS:
+        return "file"
+    if encoder in _MP_FAST_ENCODERS:
+        return "fast"
+    return ""
+
 
 def append_nvenc_advanced_args(cmd_list, settings) -> List[str]:
     """NVENC 深层码率控制参数：-rc / -spatial-aq / -temporal-aq / -aq-strength /
@@ -6668,6 +6693,31 @@ def _append_audio_speed_reverse(settings, audio_filters):
         audio_filters.append("areverse")
     if not audio_filters:
         audio_filters.append("asetpts=PTS-STARTPTS")
+
+
+def _speed_match_factor(cur_eff, old_speed, target_dur, lo=0.25, hi=4.0):
+    """按「当前有效时长 + 旧倍率」反推让输出时长等于 target_dur 的新倍率。
+
+    🔴 `_get_effective_duration` 返回的是**已含当前变速**的输出时长（截取 ÷ old_speed），
+    故必须先乘回 old_speed 还原「截取后、变速前」源时长 D，再算 new_speed = D / target_dur。
+    直接用 cur_eff / target_dur 会把旧倍率叠错：2× 的 120s 源当前 60s、目标 60s，
+    正确仍是 2×，错误公式会算成 1× ⇒ 输出变 120s。
+
+    返回 (new_speed, clamped)；输入无效返回 None。
+    """
+    try:
+        cur = float(cur_eff or 0.0)
+        tgt = float(target_dur or 0.0)
+        old = float(old_speed or 1.0)
+        lo = float(lo)
+        hi = float(hi)
+    except (TypeError, ValueError):
+        return None
+    if cur <= 0 or tgt <= 0 or old <= 0 or lo <= 0 or hi < lo:
+        return None
+    raw = (cur * old) / tgt
+    new_sp = min(max(raw, lo), hi)
+    return new_sp, (abs(new_sp - raw) > 1e-9)
 
 
 def alert_if(cond, title, msg, kind='warning', parent=None):
@@ -21133,6 +21183,40 @@ def metadata_rotation_filters(rotation_deg) -> str:
     return ""
 
 
+def metadata_rotation_dims(ffprobe_cmd: str, file_path: str, w, h):
+    """编码宽高 → ffmpeg `-i` 自动 autorotate 后的**显示宽高**（只交换 90/270）。
+
+    2026-12-26 收进旋转转发中心：`SimplePreviewer._run_probe` 用 ffprobe 原始宽高算
+    画面比，而 `_launch_video` 的 `-i` 已由 ffmpeg 自动转正，两边不交换就会把竖画面
+    横拉成胖画面。凡「`-i` 输入 + 按显示尺寸算 scale / 窗口」的入口一律走本函数，
+    与 `get_video_base_dimensions` 共用 `_probe_metadata_rotation` 单一判据。
+    """
+    try:
+        rot = _probe_metadata_rotation(ffprobe_cmd, file_path)
+    except Exception:
+        rot = None
+    if rot is not None and rot % 180 == 90:
+        return h, w
+    return w, h
+
+
+def metadata_rotation_input_noautorotate(ffprobe_cmd: str, file_path: str) -> bool:
+    """外部 `-i` 输入是否需要 per-input `-noautorotate`。
+
+    判据与 `metadata_rotation_filters` / `graph_prepend_metadata_rotation` 同源：
+    图内已为该输入补了 transpose（movie= 不读 display matrix 的补偿）时，若它又被
+    `_rewrite_movie_inputs` 改写成外部 `-i`，ffmpeg 默认 autorotate 会造成双重旋转
+    + SAR 歪斜 ⇒ 必须对该 `-i` 关自动旋转。无旋转输入返回 False（命令逐字节不变）。
+    只供管道改写出的子输入使用；主输入与 `_branch_inputs` 的链首没有 transpose，
+    绝不能套用本判据。
+    """
+    try:
+        return bool(metadata_rotation_filters(
+            _probe_metadata_rotation(ffprobe_cmd, file_path)))
+    except Exception:
+        return False
+
+
 def graph_prepend_metadata_rotation(graph, rot_filters, labels=("[VIN]", "[vid1]")) -> str:
     """把元数据旋转的 transpose 串前置到复杂图的**主输入标签之后**。
 
@@ -22644,6 +22728,20 @@ def audio_stream_suffix(n):
     return f":{n}"
 
 
+def audio_samplerate_value(settings):
+    """取轨道采样率设置的唯一 auto 口径：auto / 空 / 缺省 → None（保持源采样率）。
+
+    兼容主面板 audio_samplerate 与封装页轨道级 samplerate 两套键名；
+    build_audio_encoder_args / audio_soxr_resample_filter / 图内 aloop 链共用。
+    """
+    sr = settings.get("audio_samplerate")
+    if sr is None:
+        sr = settings.get("samplerate", AUDIO_AUTO)
+    if not sr or sr == AUDIO_AUTO:
+        return None
+    return str(sr)
+
+
 def build_audio_encoder_args(acodec, settings, stream_tag="", skip_ar=False):
     """统一拼装单条音频输出流参数，处理无损 / auto 边界。
 
@@ -22682,11 +22780,9 @@ def build_audio_encoder_args(acodec, settings, stream_tag="", skip_ar=False):
             args += ["-q:a" + stream_tag, str(q)]
     elif br and br != AUDIO_AUTO and acodec not in LOSSLESS_AUDIO_CODECS:
         args += ["-b:a" + stream_tag, str(br)]
-    sr = settings.get("audio_samplerate")
-    if sr is None:
-        sr = settings.get("samplerate", AUDIO_AUTO)
-    if sr and sr != AUDIO_AUTO and not skip_ar:
-        args += ["-ar:a" + stream_tag, str(sr)]
+    sr = audio_samplerate_value(settings)
+    if sr and not skip_ar:
+        args += ["-ar:a" + stream_tag, sr]
     return args
 
 
@@ -22711,10 +22807,8 @@ def audio_soxr_resample_filter(settings):
     # （aresample 已完成重采样，-ar 冗余）。
     if not settings.get("soxr_enabled", False):
         return None
-    sr = settings.get("audio_samplerate")
-    if sr is None:
-        sr = settings.get("samplerate", AUDIO_AUTO)
-    if sr and sr != AUDIO_AUTO:
+    sr = audio_samplerate_value(settings)
+    if sr:
         return f"aresample={sr}:resampler=soxr"
     return None
 
@@ -22825,6 +22919,11 @@ HW_MODE_ENCODER = {
 # 全是内置常量、不读任何外部设置；点哪项只写哪项。速度档同时写「编码预设」+
 # 当前码控的质量值，档位值按该编码器 preset 表挑第一个命中（软件 veryfast…、
 # NVENC p1…p7、QSV、AMF、SVT-AV1 数字档、VP9），故 UI 不必按编码器族分派。
+# 基准档位值是 x264 / CQ / GQ 共用刻度（x264 默认 CRF 23）。
+# 只有软件 libx265 的 CRF 刻度整体高约 +5（x265 默认 28 ≈ x264 的 23），
+# 直接把 x264 的值喂给 x265 会让画质过高、体积反而比 H264 还大。
+# 硬件 HEVC（hevc_nvenc 的 -cq / hevc_qsv 的 -global_quality / hevc_amf 的 -qp）
+# 刻度与 x264 一致（默认 23 附近）⇒ 不偏移。统一走 quick_quality_value()。
 QUICK_SPEED_TIERS = (
     ("极快",   26),
     ("快速",   24),
@@ -22832,6 +22931,12 @@ QUICK_SPEED_TIERS = (
     ("高画质", 21),
     ("极致",   19),
 )
+
+def quick_quality_value(base, encoder):
+    """基准质量值（x264/CQ/GQ 刻度）→ 指定编码器的实际值。
+    只有软件 libx265 需要 +5；其余编码器（含硬件 HEVC）原值返回。"""
+    return int(base) + 5 if encoder == "libx265" else int(base)
+
 QUICK_SPEED_CANDS = (
     ("veryfast", "superfast", "ultrafast", "p1", "rt", "8", "speed"),
     ("faster", "fast", "p2", "7", "6", "speed"),
@@ -23682,10 +23787,14 @@ class VideoEncoderFrame(ttk.LabelFrame):
 
 
     def __init__(self, parent, app, refresh_callback=None,
-                 pix_fmt_frame_provider=None, container_provider=None, **kwargs):
+                 pix_fmt_frame_provider=None, container_provider=None,
+                 allow_multipass=True, **kwargs):
         super().__init__(parent, text="视频编码与质量", padding="5", **kwargs)
         self.app = app                     # 保存主界面引用
         self.refresh_callback = refresh_callback
+        # 2026-12-23：封装页（轨道设置 / 视频节点 / 命令编辑器）不走转换页队列的两遍控制器，
+        # 且任务复杂通常按 CRF 单遍编码 ⇒ 由调用方传 False 隐藏「2-Pass / 多遍」入口。
+        self._allow_multipass = allow_multipass
         self._suppress_update = False
         self._last_encoder = None          # 用于记录上次编码器
         self._suppress_copy_hint = False   # 加载预设时禁止提示
@@ -23810,6 +23919,11 @@ class VideoEncoderFrame(ttk.LabelFrame):
         self.qsv_extbrc = tk.StringVar(value="auto")
         self.qsv_lookahead_depth = tk.StringVar(value="")
         self.qsv_lookahead = tk.StringVar(value="auto")
+        # 2026-12-23：固定码率多遍入口（与「固定比特率」同一行右侧）
+        self.multipass_enable = tk.BooleanVar(value=False)
+        self.multipass_kind = tk.StringVar(value=_MP_KIND_TO_LABEL["file"])
+        # QSV 前瞻独立勾选（默认关；核显 QSV 通常只生效 -extbrc 1 软件码率控制）
+        self.multipass_qsv_lookahead = tk.BooleanVar(value=False)
         self.amf_rc_mode = tk.StringVar(value="auto")
         self.amf_qvbr_quality = tk.StringVar(value="")
         self.amf_vbaq = tk.StringVar(value="auto")
@@ -24181,27 +24295,32 @@ class VideoEncoderFrame(ttk.LabelFrame):
                  "多遍分析（-multipass）：让编码器先粗分析一遍再正式编码。\n\n"
                  "• disabled：单遍，最快\n• qres：四分之一分辨率分析，画质/速度折中（推荐）\n"
                  "• fullres：全分辨率分析，最慢但最接近两遍编码的效果\n\n"
-                 "注意：这是单次编码内的多遍分析，不是传统意义上的两遍编码（2-pass）。")
+                 "注意：这是单次编码内的多遍分析，不是传统意义上的文件级两遍编码\n"
+                 "（2-pass），画质提升弱于软件 2-Pass；能否生效依显卡/驱动而定。\n"
+                 "追求画质请优先用 libx264 / libx265 的文件级 2-Pass。")
         elif _codec in _QSV_ENCODERS:
             _r = _newrow()
             _add(_r, "扩展码控:",
                  lambda p: ttk.Combobox(p, textvariable=self.qsv_extbrc,
                                         values=["自动", "开", "关"],
                                         state="readonly", width=8),
-                 "扩展码率控制（-extbrc）：让 QSV 用更精细的码率分配算法。\n\n"
+                 "扩展码率控制（-extbrc，软件码率控制）：让 QSV 用更精细的码率分配算法。\n\n"
                  "• 自动：交给驱动决定（不写该参数）\n• 开：启用（画质更好，略慢）\n• 关：关闭\n\n"
-                 "本机 Intel 核显实测编码 rc=0。")
+                 "本机 Intel 核显实测编码 rc=0，核显通常只生效这一项；\n"
+                 "画质优先仍推荐 libx264 / libx265 的文件级 2-Pass。")
             _add(_r, "前瞻深度:",
                  lambda p: ttk.Entry(p, textvariable=self.qsv_lookahead_depth, width=6),
                  "前瞻深度（-look_ahead_depth，0~100，留空=不写）。\n\n"
-                 "越大码率分配越准、画质越好，代价是延迟与显存占用上升。")
+                 "越大码率分配越准、画质越好，代价是延迟与显存占用上升。\n"
+                 "⚠️ 需要显卡/驱动支持（一般仅 Arc / 专业级 Intel 显卡）；\n"
+                 "核显 QSV 可能无效或报错，固定码率快速多遍里的「QSV 前瞻」默认不勾选。")
             _add(_r, "前瞻码控:",
                  lambda p: ttk.Combobox(p, textvariable=self.qsv_lookahead,
                                         values=["自动", "开", "关"],
                                         state="readonly", width=8),
                  "前瞻码率控制（-look_ahead，仅 H.264 QSV 有此项）。\n\n"
-                 "启用后配合左边的「前瞻深度」生效；HEVC/AV1 QSV 无此选项，会自动忽略。\n\n"
-                 "⚠️ 与 ICQ 质量模式搭配效果最佳。")
+                 "启用后配合左边的「前瞻深度」生效；HEVC/AV1 QSV 无此选项，会自动忽略。\n"
+                 "⚠️ 需显卡支持前瞻（核显通常不支持），与 ICQ 质量模式搭配效果最佳。")
         elif _codec in _AMF_ENCODERS:
             _r = _newrow()
             _add(_r, "码率模式:",
@@ -24321,6 +24440,58 @@ class VideoEncoderFrame(ttk.LabelFrame):
         self.apple_tag_enabled.trace_add("write", self._on_faststart_toggled)
         # 2026-10-07：profile ↔ 像素格式联动（10bit 档自动配套 + 切走还原）
         self.profile_var.trace_add("write", self._on_profile_pix_fmt_link)
+        # 2026-12-23：固定码率多遍开关/类型 → 刷新命令预览 + 编码器切换联动
+        self.vcodec.trace_add("write", self._refresh_multipass_ui)
+        self.multipass_enable.trace_add("write", self._on_faststart_toggled)
+        self.multipass_kind.trace_add("write", self._on_faststart_toggled)
+        self.multipass_qsv_lookahead.trace_add("write", self._on_faststart_toggled)
+
+    def _refresh_multipass_ui(self, *args):
+        """按当前编码器刷新固定码率多遍入口的可用性与默认类型。
+
+        4 家族各有唯一匹配的多遍类型（x264/x265=file，NVENC/QSV=fast），
+        因此下拉只列当前家族对应的一项，避免用户选出对编码器无效的组合。
+        QSV 前瞻独立勾选只在 QSV 编码器下显示，默认不勾选。
+        """
+        cb = getattr(self, "multipass_cb", None)
+        combo = getattr(self, "multipass_kind_combo", None)
+        qcb = getattr(self, "multipass_qsv_lookahead_cb", None)
+        if cb is None or combo is None:
+            return
+        # 切编码器可能连带触发 rate_control_type 变化 ⇒ update_dynamic_controls
+        # 重建 dynamic_frame 并销毁旧控件；旧 trace 随后到达时静默跳过（重建末尾已自己刷过）
+        with suppress(Exception):
+            if not cb.winfo_exists() or not combo.winfo_exists():
+                return
+            if qcb is not None and not qcb.winfo_exists():
+                qcb = None
+        enc = self.vcodec.get()
+        kind = _mp_kind_for_encoder(enc)
+        if not kind:
+            cb.config(state="disabled")
+            combo.config(state="disabled")
+            if qcb is not None:
+                qcb.pack_forget()
+            return
+        cb.config(state="normal")
+        label = _MP_KIND_TO_LABEL[kind]
+        combo["values"] = [label]
+        if self.multipass_kind.get() != label:
+            self.multipass_kind.set(label)
+        combo.config(state="normal" if self.multipass_enable.get() else "disabled")
+        if qcb is not None:
+            if enc in ("h264_qsv", "hevc_qsv"):
+                if qcb.winfo_manager() != "pack":
+                    qcb.pack(side=tk.LEFT, padx=(4, 0))
+                # H.264 / HEVC QSV 均可勾选（是否生效取决于显卡/驱动）；开启多遍才允许勾
+                qcb.config(state=("normal" if self.multipass_enable.get() else "disabled"))
+            else:
+                qcb.pack_forget()
+
+    def _on_multipass_toggled(self, *args):
+        """勾选「2-Pass / 多遍」→ 归位到当前编码器家族的类型并刷新预览。"""
+        self._refresh_multipass_ui()
+        self._on_faststart_toggled()
 
     def _on_faststart_toggled(self, *args):
         """「网络优化」勾选 → 刷新命令预览。
@@ -24464,6 +24635,40 @@ class VideoEncoderFrame(ttk.LabelFrame):
             self.bitrate_entry = ttk.Entry(frame, textvariable=self.bitrate_video, width=12)
             self.bitrate_entry.pack(side=tk.LEFT, padx=5)
             self.bitrate_entry.bind("<FocusOut>", self.fix_bitrate_value)
+            # 选中固定码率后此行原本只剩一个短输入框、右侧大片留白 ⇒ 多遍入口并排放在右边
+            # 封装页（allow_multipass=False）不显示：那边不好进队列、任务复杂不适合跑两遍
+            if self._allow_multipass:
+                self.multipass_cb = ttk.Checkbutton(
+                    frame, text="2-Pass / 多遍", variable=self.multipass_enable,
+                    command=self._on_multipass_toggled)
+                self.multipass_cb.pack(side=tk.LEFT, padx=(16, 4))
+                ToolTip(self.multipass_cb,
+                        "固定码率下的多遍优化（仅对 4 类编码器生效，默认关；仅转换页可用）。\n\n"
+                        "• libx264 / libx265：文件级 2-Pass（两条命令完整扫描 + 临时统计文件）\n"
+                        "  ⇒ 画质优先推荐这个，质量提升最明显；代价是速度最慢。\n"
+                        "• H.264 / HEVC NVENC：单命令 -multipass qres（帧级内部多遍，无统计文件）\n"
+                        "  速度极快，但画质提升弱于文件级 2-Pass；效果依显卡/驱动而定。\n"
+                        "• H.264 / HEVC QSV：单命令 -extbrc 1（软件码率控制，核显通常可用）\n"
+                        "  前瞻由右边「QSV 前瞻」单独控制，默认不勾选（需显卡支持）。\n\n"
+                        "其他编码器或非固定码率（CRF/CQ/GQ）下此勾选自动忽略。",
+                        wraplength=460)
+                self.multipass_kind_combo = ttk.Combobox(
+                    frame, textvariable=self.multipass_kind, state="readonly", width=13)
+                self.multipass_kind_combo.pack(side=tk.LEFT, padx=(0, 4))
+                # QSV 前瞻单独拆出：与 -extbrc 1 分离，默认不勾选
+                self.multipass_qsv_lookahead_cb = ttk.Checkbutton(
+                    frame, text="QSV 前瞻", variable=self.multipass_qsv_lookahead,
+                    command=self._on_multipass_toggled)
+                ToolTip(self.multipass_qsv_lookahead_cb,
+                        "QSV 前瞻优化（-look_ahead_depth 40，独立勾选，默认关）。\n\n"
+                        "• 与前面的 -extbrc 1（软件码率控制）分开：核显 QSV 通常只生效\n"
+                        "  -extbrc 1；前瞻需要显卡/驱动支持（一般仅 Arc / 专业级 Intel 显卡），\n"
+                        "  核显可能无效或报错，请按自己的显卡实测决定是否开启。\n"
+                        "• H.264 / HEVC QSV 都可勾选（注入 -look_ahead_depth 40）；\n"
+                        "  本机核显 9.0.2 上 hevc_qsv 组合报 Invalid FrameType:0，别的显卡可能可用。\n"
+                        "• 追求画质仍推荐 libx264 / libx265 的文件级 2-Pass。",
+                        wraplength=460)
+                self._refresh_multipass_ui()
         elif rc == "compression":
             frame = ttk.Frame(self.dynamic_frame)
             frame.pack(fill=tk.X, expand=True)
@@ -24574,6 +24779,12 @@ class VideoEncoderFrame(ttk.LabelFrame):
             "qsv_extbrc": self.qsv_extbrc.get(),
             "qsv_lookahead_depth": self.qsv_lookahead_depth.get(),
             "qsv_lookahead": self.qsv_lookahead.get(),
+            # 2026-12-23：固定码率多遍（off / file / fast，默认 off；封装页隐藏 ⇒ 恒 off）
+            "multipass_mode": ("off" if (not self._allow_multipass
+                                         or not self.multipass_enable.get())
+                               else _MP_LABEL_TO_KIND.get(self.multipass_kind.get(), "off")),
+            "multipass_qsv_lookahead": (self.multipass_qsv_lookahead.get()
+                                        if self._allow_multipass else False),
             "amf_rc_mode": self.amf_rc_mode.get(),
             "amf_qvbr_quality": self.amf_qvbr_quality.get(),
             "amf_vbaq": self.amf_vbaq.get(),
@@ -24621,6 +24832,14 @@ class VideoEncoderFrame(ttk.LabelFrame):
             self.qsv_extbrc.set(settings.get("qsv_extbrc", "auto") or "auto")
             self.qsv_lookahead_depth.set(settings.get("qsv_lookahead_depth", "") or "")
             self.qsv_lookahead.set(settings.get("qsv_lookahead", "auto") or "auto")
+            # 2026-12-23：固定码率多遍回读（旧预设无此键 → off = 旧行为）
+            _mp = str(settings.get("multipass_mode", "off") or "off").strip().lower()
+            _mp_ok = _mp in ("file", "fast") and _mp == _mp_kind_for_encoder(settings.get("encoder", ""))
+            self.multipass_enable.set(_mp_ok)
+            if _mp_ok:
+                self.multipass_kind.set(_MP_KIND_TO_LABEL[_mp])
+            # 旧设置/旧预设无此键 → 关（不注入 -look_ahead_depth）
+            self.multipass_qsv_lookahead.set(bool(settings.get("multipass_qsv_lookahead", False)))
             self.amf_rc_mode.set(settings.get("amf_rc_mode", "auto") or "auto")
             self.amf_qvbr_quality.set(settings.get("amf_qvbr_quality", "") or "")
             self.amf_vbaq.set(settings.get("amf_vbaq", "auto") or "auto")
@@ -38862,8 +39081,10 @@ class SimplePreviewer:
                           "（串行合并逐段构建，无法定位到某一段；保存后重开预览即可）",
                      background="#FFE3E0", foreground="#7A1F14", anchor="w",
                      padx=6, pady=3).pack(fill=tk.X, padx=6, pady=(6, 0))
+        # 画面区底色用浅灰（不再是黑）：素材常见的黑边/黑场要和窗口底色分得开，
+        # 否则画面周围一圈黑分不清是视频内容还是窗口留白。前景文字同步转深色。
         self.canvas = ttk.Label(self.win, text="正在加载预览…", anchor=tk.CENTER,
-                                background="black", foreground="white")
+                                background="#D9D9D9", foreground="#222222")
         self.canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
         # 波形画布（仅音频模式显示，占视频画面同一槽位）：点击/拖动=seek。
         # 先 pack 再 pack_forget 占住 pack 序位；模式切换用 before=ctl_frame 精确回位。
@@ -39322,6 +39543,10 @@ class SimplePreviewer:
                         self.has_video = True
                         w, h = s.get("width"), s.get("height")
                         if w and h:
+                            # 统一走旋转转发中心（metadata_rotation_dims）：`-i` 已由
+                            # ffmpeg 自动转正，aspect 必须按显示尺寸算，否则竖画面被横拉。
+                            # 管道合成模式随后由 _pipe_aspect 覆盖，不受影响。
+                            w, h = metadata_rotation_dims(self.ffprobe, self.file, w, h)
                             self._aspect = float(w) / float(h)
                         if self._dur is None:
                             d = s.get("duration")  # 流级时长（ffprobe_json 只带 streams）
@@ -42649,6 +42874,16 @@ class SimplePreviewer:
         #    4K：带 1.08s / 不带 0.51s（慢 2 倍）。且 Windows 任务管理器通常**不把硬件解码
         #    计入 GPU 占用率**，表现就是「GPU 没动静、ffmpeg 还是 60% CPU」—— 那是滤镜在
         #    CPU 上跑，属预期，不是没生效。
+        # 🔴 2026-12-26（3gp 元数据旋转「双重旋转 + 拉伸」根因）：_rewrite_movie_inputs
+        #   把图内 movie= 改写成外部 -i 后，ffmpeg 默认 -autorotate 会先把它转正；而 10-29
+        #   给 movie= 补的 `_sub_rot_tf`（transpose=2）仍留在链首 ⇒ 转两次 + SAR 16/9 +
+        #   force_scale 非等比拉回显示尺寸。给这批**改写出的子输入**加 per-input
+        #   -noautorotate，让图内所有输入统一停在存储帧（与 _sub_rot_tf / mpv / ffplay
+        #   图谱完全一致）；主输入与 _branch_inputs 绝不能加（它们的链首没补 transpose）。
+        #   无元数据旋转的素材不加 ⇒ 命令逐字节不变。
+        #   判据统一收在旋转转发中心 `metadata_rotation_input_noautorotate`。
+        _sub_noautorot = [metadata_rotation_input_noautorotate(self.ffprobe, _p)
+                          for (_p, _ss) in _sub_inputs]
         _probe_opts = ["-probesize", "500000", "-analyzeduration", "200000"]
         cmd = [self.ff, "-hide_banner", "-nostdin"] + _probe_opts
         if _is_static_image_file(self.file):
@@ -42657,8 +42892,9 @@ class SimplePreviewer:
             cmd.extend(["-loop", "1"] + _probe_opts + ["-i", self.file])
             # 图内视频 movie= 若已被改写成外部输入（图片主 + 视频水印等场景），同样必须补上
             # 这批 -i —— 否则图里引用的 [N:v] 标签没有对应输入，ffmpeg 直接报 Stream map 错。
-            for (_p, _ss) in _sub_inputs:
-                cmd.extend(["-ss", "%.6f" % _ss] + _probe_opts + ["-i", _p])
+            for _si, (_p, _ss) in enumerate(_sub_inputs):
+                _na = ["-noautorotate"] if (_si < len(_sub_noautorot) and _sub_noautorot[_si]) else []
+                cmd.extend(["-ss", "%.6f" % _ss] + _probe_opts + _na + ["-i", _p])
         elif _out_mode:
             # 输出时间轴模式：首段带深 trim 时给主输入加输入级 -ss（方向A，见上）；无则照旧不 seek
             # （图内绝对 trim 保持原样 = 旧行为逐字节一致）。
@@ -42682,8 +42918,9 @@ class SimplePreviewer:
             cmd.extend(_main_input_args(self.file, seek=pre, probe_opts=_probe_opts))
             # 子输入（原图内 movie=）各带一份 -ss：0 基模型下固定取 0（子素材从 0 解码，
             # 子链自带 trim=start=S_sub+STARTPTS 归零，与 scrub 无关，见 _rewrite_movie_inputs）。
-            for (_p, _ss) in _sub_inputs:
-                cmd.extend(["-ss", "%.6f" % _ss] + _probe_opts + ["-i", _p])
+            for _si, (_p, _ss) in enumerate(_sub_inputs):
+                _na = ["-noautorotate"] if (_si < len(_sub_noautorot) and _sub_noautorot[_si]) else []
+                cmd.extend(["-ss", "%.6f" % _ss] + _probe_opts + _na + ["-i", _p])
             # 方案A 拆出来的分支输入：与主输入同一文件，各带自己的 -ss(=X_k+T)，
             # 每条分支只解码自己那几帧 ⇒ 不再从 seek 点向前空解 X_k 秒（4K 秒开）。
             for (_bi, _bss) in _branch_inputs:
@@ -48203,6 +48440,16 @@ def _sc_codec_family(codec):
     return ""
 
 
+def _sc_infer_encoder(codec_name):
+    """源编码名 → 同族软件编码器（智能切割 copy 模式自动推断用）。
+
+    只认 H.264/H.265：与 _smart_cut_precheck 的源族限制一致。
+    其它族返回空串 → 调用点按「不支持」拒绝。固定软件编码器，
+    不跟随 NVENC/QSV 硬件偏好（copy 模式下用户未表达硬件意图）。"""
+    return {"h264": "libx264", "hevc": "libx265"}.get(
+        _sc_codec_family(codec_name), "")
+
+
 def _sc_probe_video(ffprobe, path, timeout=20):
     """ffprobe 取首路视频/音频信息；失败返回 None。"""
     if not ffprobe or not path or not os.path.exists(path):
@@ -48528,7 +48775,7 @@ _COPY_FILTER_EXCLUDE_KEYS = frozenset({
     "_file_path", "_error", "_placeholder", "_no_probe", "combo_seek", "language", "title",
     # —— 编码器 / 输出参数（不属于「滤镜」范畴，各轨道通常不同）——
     "encoder", "rate_control_type", "crf_value", "cq_value", "global_quality",
-    "bitrate_video", "bitrate", "samplerate", "frame_rate_type", "frame_rate_custom",
+    "bitrate_video", "bitrate", "multipass_mode", "multipass_qsv_lookahead", "samplerate", "frame_rate_type", "frame_rate_custom",
     "pix_fmt_enabled", "pix_fmt", "subtitle_enabled", "subtitle_path",
     "preset", "tune", "profile", "maxrate", "bufsize", "gop_size", "bf_frames",
     # —— 帧设置（2026-09-16）：同样是输出参数，不随「复制滤镜」走 ——
@@ -50302,6 +50549,18 @@ class FFmpegBatchGUI:
             return bool(_v and _v[1])
         if self._settings_needs_alpha(cs):
             return True
+        # 2026-12-22（Q-286 base 同款）：禁用解析下轨道从未 ffprobe 过，不探文件像素格式。
+        # 原来每轨 _get_video_pix_fmt → _get_cached_stream_info → ffprobe（失败不写缓存），
+        # 串行 _merge_needs_alpha 遍历全部视频轨 ⇒ 拖入/输出预览/命令构建/开始合并反复起
+        # 几百次 ffprobe，「禁用解析」形同虚设（既有 _test_merge_skip_probe J6/J9d 失败）。
+        # 判据与 _build_concat_copy_mode 的 _no_probe_any 同源：开关已勾 或 轨道带 _no_probe。
+        try:
+            if self._merge_probe_skipped():
+                return False
+        except Exception:
+            pass
+        if cs.get("_no_probe", False):
+            return False
         try:
             _pf = self._get_video_pix_fmt(fp, 0)
             if _pf and self._pix_fmt_has_alpha(_pf):
@@ -59536,6 +59795,223 @@ class FFmpegBatchGUI:
             return cmd_list
         return self._apply_custom_args(cmd_list, parsed, verbose=verbose)
 
+    # ---------- 固定码率多遍 / 2-Pass 统一后处理（2026-12-23） ----------
+    # 放在 generate_ffmpeg_command 最末端：覆盖水印 / GIF / 分段拼接 / 普通四条构建路径，
+    # 预览播放器不走这里。默认 multipass_mode=off 时零改动。
+    @staticmethod
+    def _twopass_stats_prefix(input_path, output_path, task=None):
+        """统计文件前缀（纯文件名，无盘符冒号）。
+
+        🔴 实测坑：libx265 的 `-x265-params pass=1:stats=<路径>` 用 `:` 分隔键值，
+        Windows 绝对路径里的 `C:` 会让 x265 参数解析直接 rc=127（单/双反斜杠转义都无效）；
+        所以 stats 一律用纯文件名，两遍执行时统一把 cwd 设为 %TEMP%（见 _run_two_pass），
+        兼容 FFmpeg 7.1 与 9.0。前缀由输入+输出 hash 决定，同任务两遍必然一致、不同任务不撞名。
+        """
+        explicit = getattr(task, "_twopass_stats_prefix", None) if task else None
+        if explicit:
+            return str(explicit)
+        key = normalize_path(input_path or "") + "|" + normalize_path(output_path or "")
+        return "kli_2pass_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _find_output_arg_index(cmd_list, output_path):
+        """从末尾找最终输出路径参数的下标；找不到返回 -1。"""
+        if not output_path:
+            return -1
+        norm = normalize_path(output_path)
+        for i in range(len(cmd_list) - 1, -1, -1):
+            try:
+                if normalize_path(cmd_list[i]) == norm:
+                    return i
+            except Exception:
+                continue
+        return -1
+
+    @classmethod
+    def _insert_before_output(cls, cmd_list, opts, output_path):
+        """把 opts 插在最终输出路径之前（绝不追加到输出路径后面）。"""
+        idx = cls._find_output_arg_index(cmd_list, output_path)
+        if idx < 0:
+            idx = len(cmd_list)
+        cmd_list[idx:idx] = list(opts)
+        return cmd_list
+
+    @staticmethod
+    def _x265_pass_kv(pass_no, prefix):
+        """x265 单遍统计参数（纯文件名；Windows 盘符冒号会破坏 x265-params 解析）。"""
+        return "pass=%d:stats=%s.log" % (pass_no, prefix)
+
+    @classmethod
+    def _set_x265_pass_params(cls, cmd_list, pass_no, prefix, output_path=None):
+        """把 -x265-params 里的 pass/stats 键整体替换为指定遍次，保留 HDR 等其他键。
+
+        🔴 必须同时剥掉旧的 `pass=` 与 `stats=`：只剥 pass= 会留下上一遍的 stats=
+        形成重复键（x265 可能按旧值或最后值解析，第一遍/第二遍衔接不可靠）。
+        """
+        kv = cls._x265_pass_kv(pass_no, prefix)
+        pos = -1
+        for i, a in enumerate(cmd_list):
+            if a == "-x265-params" and i + 1 < len(cmd_list):
+                pos = i + 1
+        if pos >= 0:
+            kept = [s.strip() for s in str(cmd_list[pos] or "").split(":")
+                    if s.strip() and not s.strip().startswith(("pass=", "stats="))]
+            cmd_list[pos] = ":".join(kept + [kv])
+        elif output_path is not None:
+            cls._insert_before_output(cmd_list, ["-x265-params", kv], output_path)
+        return cmd_list
+
+    @classmethod
+    def _merge_x265_params_at(cls, cmd_list, kv, output_path):
+        """按 key 合并 -x265-params 的 pass/stats，不覆盖 HDR 等已有键值。"""
+        pos = -1
+        for i, a in enumerate(cmd_list):
+            if a == "-x265-params" and i + 1 < len(cmd_list):
+                pos = i + 1
+        if pos >= 0:
+            cur = [s.strip() for s in str(cmd_list[pos] or "").split(":") if s.strip()]
+            new_keys = {x.split("=", 1)[0].strip() for x in kv.split(":") if "=" in x}
+            kept = [x for x in cur if not ("=" in x and x.split("=", 1)[0].strip() in new_keys)]
+            cmd_list[pos] = ":".join(kept + [kv])
+        else:
+            cls._insert_before_output(cmd_list, ["-x265-params", kv], output_path)
+        return cmd_list
+
+    def _apply_multipass_cmd(self, cmd_list, settings, input_path, output_path, task=None):
+        """统一注入固定码率多遍参数（默认 off → 原样返回）。"""
+        mode = str(settings.get("multipass_mode") or "off").strip().lower()
+        enc = settings.get("encoder", "")
+        if mode == "off" or mode != _mp_kind_for_encoder(enc):
+            return cmd_list
+        if settings.get("rate_control_type", "crf") != "bitrate" or settings.get("only_audio"):
+            return cmd_list
+        if not isinstance(cmd_list, list) or len(cmd_list) < 3:
+            return cmd_list
+        if mode == "fast":
+            return self._apply_fast_multipass_cmd(cmd_list, enc, output_path, settings)
+        # 文件级 2-Pass 只在队列执行器里派生两遍（见 _run_two_pass）：
+        # 命令生成/预览/复制/命令编辑器一律保持「无 pass 参数的基础命令」，
+        # 绝不对外暴露不可单独运行的第 2 遍命令。
+        return cmd_list
+
+    @classmethod
+    def _apply_fast_multipass_cmd(cls, cmd_list, enc, output_path, settings=None):
+        """单次命令内的等效多遍（NVENC / QSV），用户已手填高级参数时不覆盖。
+
+        QSV 的 -extbrc 1（软件码率控制）与 -look_ahead_depth 分离：
+        前者默认注入，后者只有独立勾选 multipass_qsv_lookahead 才注入（默认关）。
+        """
+        if enc in ("h264_nvenc", "hevc_nvenc"):
+            if "-multipass" not in cmd_list:
+                cls._insert_before_output(cmd_list, ["-multipass", "qres"], output_path)
+            return cmd_list
+        if "-extbrc" not in cmd_list:
+            cls._insert_before_output(cmd_list, ["-extbrc", "1"], output_path)
+        # 核显前瞻通常不支持（本机 hevc_qsv 组合 rc=183），但别的显卡可能可用 ⇒
+        # 默认不写，仅独立勾选时给 h264_qsv / hevc_qsv 注入。
+        if (enc in ("h264_qsv", "hevc_qsv") and settings
+                and settings.get("multipass_qsv_lookahead", False)
+                and "-look_ahead_depth" not in cmd_list):
+            cls._insert_before_output(cmd_list, ["-look_ahead_depth", "40"], output_path)
+        return cmd_list
+
+    @classmethod
+    def _apply_file_twopass_cmd(cls, cmd_list, enc, input_path, output_path, task=None):
+        """生成第 2 遍命令（默认命令预览也展示它）；第 1 遍由 _twopass_first_pass_cmd 派生。"""
+        if cls._find_output_arg_index(cmd_list, output_path) < 0:
+            return cmd_list  # 末端处理生成多输出等形态：不注入，避免破坏命令
+        prefix = cls._twopass_stats_prefix(input_path, output_path, task)
+        if enc == "libx264":
+            if "-pass" not in cmd_list:
+                cls._insert_before_output(cmd_list, ["-pass", "2", "-passlogfile", prefix], output_path)
+        else:
+            cls._set_x265_pass_params(cmd_list, 2, prefix, output_path)
+        return cmd_list
+
+    @classmethod
+    def _twopass_first_pass_cmd(cls, cmd2, enc, input_path, output_path, task=None):
+        """由第 2 遍命令派生第 1 遍 —— 两遍视频参数逐字一致，只换 pass 与输出。"""
+        cmd1 = list(cmd2)
+        prefix = cls._twopass_stats_prefix(input_path, output_path, task)
+        if enc == "libx264":
+            for i, a in enumerate(cmd1):
+                if a == "-pass" and i + 1 < len(cmd1) and cmd1[i + 1] == "2":
+                    cmd1[i + 1] = "1"
+                    break
+            # 与第 2 遍钉死同一个 -passlogfile 前缀
+            for i, a in enumerate(cmd1):
+                if a == "-passlogfile" and i + 1 < len(cmd1):
+                    cmd1[i + 1] = prefix
+                    break
+        else:
+            cls._set_x265_pass_params(cmd1, 1, prefix)
+        idx = cls._find_output_arg_index(cmd1, output_path)
+        if idx < 0 and cmd1 and not str(cmd1[-1]).startswith("-"):
+            # 自定义/粘贴命令：settings 的输出路径可能与命令行不一致 ⇒ 兜底取末参
+            idx = len(cmd1) - 1
+        if idx < 0:
+            return None
+        # 第一遍只统计视频：替换输出为 -f null -，不浪费音频编码；其余参数全保留
+        return cmd1[:idx] + ["-an", "-f", "null", "-"]
+
+    @staticmethod
+    def _twopass_stats_files(enc, prefix):
+        """第 1 遍结束后应存在的统计文件（%TEMP% 下）。"""
+        name = os.path.basename(str(prefix or ""))
+        d = tempfile.gettempdir()
+        if enc == "libx264":
+            return [os.path.join(d, name + "-0.log")]
+        if enc == "libx265":
+            return [os.path.join(d, name + ".log")]
+        return []
+
+    @classmethod
+    def _twopass_stats_ready(cls, enc, prefix):
+        """统计文件存在且非空 —— 第 2 遍启动前的硬校验。"""
+        fs = cls._twopass_stats_files(enc, prefix)
+        return bool(fs) and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in fs)
+
+    @staticmethod
+    def _twopass_detect_pass2(argv):
+        """识别 argv 是否为文件级 2-Pass 第 2 遍命令；返回 (enc, stats_prefix) 或 None。
+
+        用于命令编辑器/自定义命令单跑拦截：没跑第 1 遍就跑第 2 遍必然报
+        `unable to open file ...log`，这里据此自动补跑第 1 遍完成衔接。
+        """
+        if not isinstance(argv, (list, tuple)):
+            return None
+        enc, prefix = None, ""
+        for i, a in enumerate(argv):
+            if a == "-pass" and i + 1 < len(argv) and str(argv[i + 1]).strip() == "2":
+                enc = "libx264"
+                if i + 2 < len(argv) and argv[i + 2] == "-passlogfile" and i + 3 < len(argv):
+                    prefix = str(argv[i + 3]).strip()
+                break
+            if a == "-x265-params" and i + 1 < len(argv):
+                for item in str(argv[i + 1]).split(":"):
+                    item = item.strip()
+                    if item.startswith("pass=") and item[5:].strip() == "2":
+                        enc = "libx265"
+                    elif item.startswith("stats="):
+                        prefix = os.path.splitext(item[6:].strip())[0]
+        if not enc or not prefix:
+            return None
+        return enc, os.path.basename(prefix)
+
+    @staticmethod
+    def _cleanup_twopass_stats(prefix):
+        """清理 %TEMP% 下某一遍统计文件的全部已知后缀（x264 / x265）。"""
+        if not prefix:
+            return
+        d = tempfile.gettempdir()
+        name = os.path.basename(str(prefix))
+        for suffix in ("", "-0.log", "-0.log.mbtree", ".log", ".log.cutree",
+                       ".log.mbtree", "-0.log.cutree"):
+            with suppress(Exception):
+                p = os.path.join(d, name + suffix)
+                if os.path.exists(p):
+                    os.unlink(p)
+
     def generate_ffmpeg_command(self, input_path: str, output_path: str, settings: dict, task=None, preview=False) -> List[str]:
         """转码命令构建入口（转码页单文件/队列/队列编辑共用，6 处调用点零改动）。
         构建后统一注入末端处理：settings["end_handling"] 各自独立（转换页 _trans_end_handling /
@@ -59574,6 +60050,8 @@ class FFmpegBatchGUI:
                 cmd_list[1:1] = ["-threads", str(int(_th))]
         except Exception:
             pass
+        # 2026-12-23：固定码率四家族多遍 / 2-Pass（默认 off 时原样返回，零行为变化）
+        cmd_list = self._apply_multipass_cmd(cmd_list, settings, input_path, output_path, task)
         return cmd_list
 
     def _warn_sub_times_oob(self, settings, preview=False):
@@ -65332,7 +65810,7 @@ class FFmpegBatchGUI:
             #   事后才知道的，预览区不预判。
             try:
                 _full = bool(self._smart_cut_full_disk())
-                if self.trim_frame.trim_active() and self.trim_frame.smart_cut.get():
+                if not self.segment_enabled.get() and self.trim_frame.trim_active() and self.trim_frame.smart_cut.get():
                     if _full:
                         cmd_str = (":: 智能切割（多步执行·全部落盘）：头段重编码 → 中间无损 copy → 尾段重编码 → 拼接\n"
                                    ":: 每段先写临时 .ts 再 concat，最稳但临时目录需 ≈ 成片体积；以下是等价单条命令（仅供参考）。\n"
@@ -65352,7 +65830,24 @@ class FFmpegBatchGUI:
                                    + cmd_str)
             except Exception:
                 pass
-    
+
+            # 文件级 2-Pass：由队列执行器自动生成/衔接两遍，预览不提供不可单跑的第 2 遍命令
+            try:
+                _mp_settings = self.get_current_settings()
+                if (_mp_settings.get("multipass_mode") == "file"
+                        and _mp_settings.get("rate_control_type") == "bitrate"
+                        and _mp_settings.get("encoder") in _MP_FILE_ENCODERS
+                        and not _mp_settings.get("only_audio")):
+                    cmd_str = (
+                        ":: 文件级 2-Pass（" + str(_mp_settings.get("encoder")) +
+                        "）：由程序自动按「第 1 遍统计 → 第 2 遍编码」两条命令顺序运行\n"
+                        ":: 统计文件由程序在 %TEMP% 自动衔接并清理，第 1 遍校验有效后才跑第 2 遍；"
+                        "此处不展示单条命令，避免复制后误单跑第 2 遍导致 unable to open file\n"
+                        ":: 点击「开始编码」直接跑两遍；也可「添加到任务列表」后「开始队列」，"
+                        "日志会逐遍打印实际执行的命令。")
+            except Exception:
+                pass
+
             # 更新预览区（根据全局开关控制状态）
             preview = self.cmd_preview
             preview.config(state='normal')
@@ -65366,6 +65861,12 @@ class FFmpegBatchGUI:
             # ---- 同步精准截取 ----
             try:
                 watermark_enabled = self.watermark_settings.get("enabled", False)
+                # Q-276 分段/截取严格分开：勾「启用分段拼接模式」兑现勾选框文案
+                # 「将忽略『截取片段』设置」——置灰截取的智能切割开关，但**不清勾选**。
+                # 行为层已由 5 处 `not segment_enabled` guard 保证智能切割不参与，
+                # 置灰只是视觉提示；保留勾选是为取消分段拼接后能自动恢复，不必手动重勾。
+                # 分段想用智能切割请用分段窗的「智能切割」二级开关（segment_smart_cut）。
+                _seg_mode = self.segment_enabled.get()
                 # 2026-09-12：删去 pip_enabled——同上，画中画只在封装页，转换页只看水印。
                 if watermark_enabled and self.trim_frame.trim_active():
                     if not self.trim_frame.precise_trim.get():
@@ -65378,6 +65879,10 @@ class FFmpegBatchGUI:
                     if not self._watermark_precise_hint_shown:
                         self._append_info_ui("[水印/画中画] 已自动启用精准截取（确保叠加对齐）。")
                         self._watermark_precise_hint_shown = True
+                elif _seg_mode:
+                    # 分段模式：置灰截取智能切割开关（勾选保留，取消分段后自动恢复；precise/combo 不受影响）
+                    self.trim_frame.precise_check.config(state='normal')
+                    self.trim_frame.smartcut_check.config(state='disabled')
                 else:
                     self.trim_frame.precise_check.config(state='normal')
                     self.trim_frame.smartcut_check.config(state='normal')
@@ -65879,7 +66384,7 @@ class FFmpegBatchGUI:
                     self._append_info_ui(
                         "[智能切割] 任务 #%d 分段不适用（%s）→ 改用重编码拼接"
                         % (_qi, _why))
-            elif _ts.get("smart_cut") and _ts.get("trim_enabled"):
+            elif not _ts.get("segment_enabled") and _ts.get("smart_cut") and _ts.get("trim_enabled"):
                 _ok, _why = self._smart_cut_precheck(_t.input, _ts)
                 if not _ok:
                     _ts["smart_cut"] = False
@@ -66020,7 +66525,7 @@ class FFmpegBatchGUI:
             except SmartCutHardError as e:
                 _smart_cut_hard_error = str(e)
                 self._append_info_ui("[智能切割] ✗ %s" % e)
-        elif task.settings.get("smart_cut") and task.settings.get("trim_enabled"):
+        elif not task.settings.get("segment_enabled") and task.settings.get("smart_cut") and task.settings.get("trim_enabled"):
             _span = self._smart_trim_span(task.settings, task.input)
             try:
                 if _span:
@@ -66034,8 +66539,20 @@ class FFmpegBatchGUI:
 
         proc = None
         retcode = -1
+        # 2026-12-23：固定码率 + libx264/libx265 + file 模式 → 真文件级 2-Pass
+        _twopass = (not task.is_custom
+                    and str(task.settings.get("multipass_mode") or "off").lower() == "file"
+                    and task.settings.get("rate_control_type") == "bitrate"
+                    and task.settings.get("encoder") in _MP_FILE_ENCODERS
+                    and not task.settings.get("only_audio", False))
+        # 自定义/粘贴命令若带文件级 2-Pass 第 2 遍标记，同样收口到唯一控制器（自动补跑第 1 遍）
+        if not _twopass and self._twopass_detect_pass2(getattr(task, "cmd", None)):
+            _twopass = True
         try:
-            if _smart_cut_hard_error:
+            if _twopass:
+                retcode = self._run_two_pass(task, total_duration)
+                _log_cmd = getattr(task, "_twopass_display", "") or cmd_str
+            elif _smart_cut_hard_error:
                 retcode = -1
             elif smart_plan is not None:
                 self._append_info_ui(
@@ -66328,11 +66845,11 @@ class FFmpegBatchGUI:
         if not settings.get("trim_enabled", False):
             return False, "未启用截取"
         enc = str(settings.get("encoder", "") or "").strip()
-        if not enc or enc in ("copy", "gif"):
-            return False, "编码器为 copy / GIF，不使用智能切割"
-        if enc not in self._SC_BOUNDARY_SUPPORTED:
-            return False, ("编码器 %s 暂不支持智能切割"
-                           "（当前支持 libx264/libx265/libsvtav1、NVENC、QSV）" % enc)
+        if not enc or enc == "gif":
+            return False, "编码器为 GIF，不使用智能切割"
+        # copy 模式：勾选智能切割时按源编码自动推断同族软件编码器，
+        # 不用用户手动把编码器改成和源一致（2026-12-19）。推断在校验源族之后做。
+        copy_auto = (enc == "copy")
         out_container = str(settings.get("output_container", "") or "").strip().lower()
         if out_container not in ("mp4", "mkv", "mov"):
             return False, "输出容器为 %s，智能切割仅支持 mp4 / mkv / mov" % (out_container or "?")
@@ -66343,6 +66860,14 @@ class FFmpegBatchGUI:
         if src_fam not in ("h264", "hevc"):
             return False, ("源编码 %s 暂不支持（智能切割目前只支持 H.264 / H.265）"
                            % (info["vcodec"] or "?"))
+        if copy_auto:
+            enc = _sc_infer_encoder(info["vcodec"])
+            if not enc:
+                return False, ("源编码 %s 无法推断同族软件编码器"
+                               % (info["vcodec"] or "?"))
+        if enc not in self._SC_BOUNDARY_SUPPORTED:
+            return False, ("编码器 %s 暂不支持智能切割"
+                           "（当前支持 libx264/libx265/libsvtav1、NVENC、QSV）" % enc)
         if _sc_codec_family(enc) != src_fam:
             return False, ("源是 %s、目标编码器是 %s —— 中间段无法 -c copy；"
                            "请改选同编码编码器，或改用精准截取" % (info["vcodec"], enc))
@@ -66555,6 +67080,20 @@ class FFmpegBatchGUI:
             info = _sc_probe_video(self.ffprobe_cmd, input_path)
         if not info:
             raise SmartCutUnavailable("读不到源视频信息")
+        # copy 模式推断（2026-12-19）：派生 settings 副本，只把边界段编码器换成
+        # 同族软件编码器；中间 copy 段走硬编码 -c copy，不读 encoder，不受影响。
+        # 不动主界面真实 encoder（copy），避免污染主命令/预览/其它设置。
+        if str(settings.get("encoder", "") or "").strip() == "copy":
+            _inferred = _sc_infer_encoder(info["vcodec"])
+            if not _inferred:
+                raise SmartCutUnavailable("源编码 %s 无法推断同族软件编码器"
+                                          % (info["vcodec"] or "?"))
+            settings = dict(settings)
+            settings["encoder"] = _inferred
+            with suppress(Exception):
+                self._append_info_ui(
+                    "[智能切割] 编码器为 copy，已自动选用同族软件编码器 %s（源 %s）"
+                    % (_inferred, info["vcodec"] or "?"))
         fps = info["r_fps"] or info["avg_fps"]
         if not fps or fps <= 0:
             raise SmartCutUnavailable("读不到帧率，改用精准截取")
@@ -66779,15 +67318,74 @@ class FFmpegBatchGUI:
             base += est
         return 0
 
-    def _smart_exec_step(self, cmd, est, base, total_duration, task, pipe_w=None):
+    def _run_two_pass(self, task, total_duration):
+        """固定码率文件级 2-Pass：由第 2 遍命令派生第 1 遍，保证两遍参数逐字一致。
+
+        复用 `_smart_exec_step`（实时日志 / 进度 / 停止信号注册）；两遍统一把 cwd 设为
+        %TEMP%，让 libx265 的 `stats=<纯文件名>` 与 libx264 的 `-passlogfile <纯前缀>`
+        落在临时目录，避开 Windows 盘符冒号与 x265-params 分隔符冲突。
+        任一遍失败/用户停止 ⇒ 不跑下一遍；统计文件在 finally 一律清理。
+        """
+        enc = task.settings.get("encoder", "")
+        # 自定义/命令编辑器粘贴来的第 2 遍命令可能没有 settings.encoder ⇒ 从命令反推
+        detected = self._twopass_detect_pass2(task.cmd or [])
+        if detected:
+            if enc not in _MP_FILE_ENCODERS:
+                enc = detected[0]
+            if not getattr(task, "_twopass_stats_prefix", None):
+                task._twopass_stats_prefix = detected[1]
+        prefix = self._twopass_stats_prefix(task.input, task.output, task)
+        task._twopass_stats_prefix = prefix
+        cmd2 = list(task.cmd or [])
+        if not cmd2:
+            self._append_info_ui("[2-Pass] ✗ 命令为空，无法执行")
+            return -1
+        # cwd 改为 %TEMP% 时，相对路径的 ffmpeg 可执行文件要钉成绝对路径
+        if not os.path.isabs(cmd2[0]):
+            cmd2[0] = os.path.abspath(cmd2[0])
+        # 队列侧唯一构造点：由基础命令派生第 2 遍，再由第 2 遍派生第 1 遍
+        # ⇒ 两遍视频参数逐字一致，且预览/复制/编辑器从不看到 pass=2 命令
+        cmd2 = self._apply_file_twopass_cmd(cmd2, enc, task.input, task.output, task)
+        cmd1 = self._twopass_first_pass_cmd(cmd2, enc, task.input, task.output, task)
+        if not cmd1:
+            self._append_info_ui("[2-Pass] ✗ 找不到输出路径，无法派生第一遍命令")
+            return -1
+        cmd1[0] = cmd2[0]
+        task._twopass_display = ("[第 1/2 遍 · 统计] " + format_cmd_for_display(cmd1) + "\n"
+                                 "[第 2/2 遍 · 编码] " + format_cmd_for_display(cmd2))
+        self._append_info_ui(">>> " + task._twopass_display.replace("\n", "\n>>> "))
+        cwd = tempfile.gettempdir()
+        est = float(total_duration or 0)
+        steps = (("统计第一遍", cmd1, 0.0), ("编码第二遍", cmd2, est))
+        try:
+            for idx, (label, cmd, base) in enumerate(steps, 1):
+                if getattr(task, "stopped_by_user", False):
+                    return -1
+                self._append_info_ui("[2-Pass] 第 %d/2 遍：%s" % (idx, label))
+                rc = self._smart_exec_step(cmd, est, base, est * 2, task, cwd=cwd)
+                if rc is None or rc != 0:
+                    return -1 if rc is None else rc
+                if idx == 1 and not self._twopass_stats_ready(enc, prefix):
+                    self._append_info_ui(
+                        "[2-Pass] ✗ 第 1 遍未生成有效统计文件（%s），已中止第 2 遍。"
+                        "（单独运行第 2 遍会报 unable to open file）" % prefix)
+                    return -1
+            return 0
+        finally:
+            self._cleanup_twopass_stats(prefix)
+
+    def _smart_exec_step(self, cmd, est, base, total_duration, task, pipe_w=None, cwd=None):
         """跑一步 ffmpeg（实时转日志 + 进度），返回 rc；异常返回 None。
 
         pipe_w 非 None ⇒ 这一步的 **stdout 让给匿名管道**（管道直连的段），
-        日志与进度只能从 stderr 读 —— 所以不能再用 `stderr=STDOUT` 合并。"""
+        日志与进度只能从 stderr 读 —— 所以不能再用 `stderr=STDOUT` 合并。
+        cwd 非 None ⇒ 仅该子进程的工作目录（2-Pass 统计文件落 %TEMP% 用）。"""
         proc = None
         try:
             kw = dict(stdin=subprocess.PIPE, text=True, encoding="utf-8",
                       errors="replace", creationflags=_ffmpeg_spawn_flags())
+            if cwd:
+                kw["cwd"] = cwd
             if pipe_w is None:
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, **kw)
@@ -66987,7 +67585,9 @@ class FFmpegBatchGUI:
         只有原始命令、看起来像卡死；先给一行进度说明，用户才知道在等什么。
         返回 True 表示后面确实会走多步管线（调用方可据此决定是否继续）。"""
         seg = bool(settings.get("segment_enabled") and settings.get("segment_smart_cut"))
-        one = (not seg) and bool(settings.get("smart_cut") and settings.get("trim_enabled"))
+        # Q-276：分段模式下截取智能切割一律不参与（即便 segment_smart_cut 没勾），
+        # 否则「分段拼接 + 截取智能切割」会误报头/中/尾分步并走单段智能切割。
+        one = (not settings.get("segment_enabled")) and bool(settings.get("smart_cut") and settings.get("trim_enabled"))
         if not (seg or one):
             return False
         self._append_info_ui(
@@ -67070,7 +67670,7 @@ class FFmpegBatchGUI:
                 with suppress(Exception):
                     self.segment_smart_cut.set(False)
                 self._append_info_ui("[智能切割] 分段不适用，已改用重编码拼接：%s" % _why)
-        elif settings.get("smart_cut") and settings.get("trim_enabled"):
+        elif not settings.get("segment_enabled") and settings.get("smart_cut") and settings.get("trim_enabled"):
             _ok, _why = self._smart_cut_precheck(input_file, settings)
             if not _ok:
                 if not messagebox.askyesno(
@@ -67143,7 +67743,7 @@ class FFmpegBatchGUI:
                         input_name, task.output, settings, _spans)
             except SmartCutUnavailable as e:
                 self._append_info_ui("[智能切割] ⚠ %s → 改用重编码拼接" % e)
-        elif settings.get("smart_cut") and settings.get("trim_enabled"):
+        elif not settings.get("segment_enabled") and settings.get("smart_cut") and settings.get("trim_enabled"):
             _span = self._smart_trim_span(settings, input_name)
             try:
                 if _span:
@@ -67154,8 +67754,18 @@ class FFmpegBatchGUI:
 
         proc = None
         retcode = -1
+        # 2026-12-23：固定码率 + libx264/libx265 + file 模式 → 直接复用队列同一 2-Pass 控制器
+        # `_run_two_pass`（唯一构造点）。不再自动入队：入队会顺带启动全部等待任务，
+        # 队列已在运行时 `start_queue` 直接返回，单文件请求会被静默跳过。
+        _twopass = (str(settings.get("multipass_mode") or "off").lower() == "file"
+                    and settings.get("rate_control_type") == "bitrate"
+                    and settings.get("encoder") in _MP_FILE_ENCODERS
+                    and not settings.get("only_audio", False))
         try:
-            if smart_plan is not None:
+            if _twopass:
+                retcode = self._run_two_pass(task, total_duration)
+                _log_cmd = getattr(task, "_twopass_display", "") or cmd_str
+            elif smart_plan is not None:
                 self._append_info_ui(
                     "[智能切割] 计划 %d 步（头/中/尾 + 拼接），预计总长 %.2fs"
                     % (len(smart_plan.steps), smart_plan.total_seconds))
@@ -67365,9 +67975,12 @@ class FFmpegBatchGUI:
             seg_enabled_var.trace_add("write", lambda *args: update_preview())
             seg_list = segments  # 直接引用，修改后保存到 task
             
-            seg_control_frame = ttk.Frame(page_segment)
-            seg_control_frame.pack(fill=tk.X, pady=10)
-            
+            # 块边框（与主转换页 / C 版同款，标题「分段拼接」）
+            seg_body = ttk.LabelFrame(page_segment, text="分段拼接", padding="5")
+            seg_body.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+            seg_control_frame = ttk.Frame(seg_body)
+            seg_control_frame.pack(fill=tk.X, pady=0)
+
             ttk.Checkbutton(seg_control_frame, text="启用分段拼接模式 (将忽略『截取片段』设置)",
                             variable=seg_enabled_var).pack(side=tk.LEFT, padx=5)
             
@@ -67410,8 +68023,8 @@ class FFmpegBatchGUI:
                        command=open_task_segment_editor).pack(side=tk.LEFT, padx=10)
 
             # 第 2 行：智能切割入口（2026-10-21）
-            seg_row2 = ttk.Frame(page_segment)
-            seg_row2.pack(fill=tk.X, pady=(0, 4))
+            seg_row2 = ttk.Frame(seg_body)
+            seg_row2.pack(fill=tk.X, pady=5)
             seg_smart_cut_var = tk.BooleanVar(
                 value=bool(task.settings.get("segment_smart_cut", False)))
             seg_smart_cut_var.trace_add("write", lambda *a: update_preview())
@@ -67432,9 +68045,8 @@ class FFmpegBatchGUI:
             
 
             ttk.Label(
-                page_segment,
-                text="勾选启用后，视频将按片段列表裁剪并拼接，所有片段使用相同的全局编码/滤镜设置。\n\n"
-                     "   建议使用（mpv、PotPlayer）等播放器打开视频，定位并获取精确到毫秒的时间。\n\n"
+                seg_body,
+                text="   勾选启用后，视频将按片段列表裁剪并拼接，所有片段使用相同的全局编码/滤镜设置。\n\n"
                      "   典型用途：简单混剪、去中间广告、提取精华片段等。",
                 foreground="grey",
                 wraplength=800,
@@ -71918,6 +72530,7 @@ class FFmpegBatchGUI:
             "mix_enabled": False,
             "audio_out_mode": "stream",
             "audio_free_end": "",
+            "audio_loop_enabled": False,
         }
         # 如果音频还有 reverse_enabled 字段（兼容），一并清除
         audio_defaults["reverse_enabled"] = False
@@ -73009,6 +73622,15 @@ class FFmpegBatchGUI:
                     _sp_track = Track(0, "video", "unknown", vf, True)
                     _sp_track.enc_settings["_no_probe"] = True
                     self.merge_tracks.append(_sp_track)
+                # 2026-12-22（用户要求）：禁用解析入队后按文件名自然排序一次。
+                # 与「排序 → 按文件名」同键（分段数字转 int、文本小写：seed_1/2/10 顺序正确）；
+                # 稳定排序保留同文件多轨的相对顺序，与 merge_sort_tracks 按文件分组等价。
+                def _skip_name_key(_t):
+                    _parts = [p for p in re.split(r'(\d+)', os.path.basename(_t.file_path)) if p]
+                    return [int(p) if p.isdigit() else p.lower() for p in _parts]
+                self.merge_tracks.sort(key=_skip_name_key)
+                self._append_info_ui(
+                    f"[排序] 禁用解析：已按文件名排序（{len(self.merge_tracks)} 个轨道）")
                 self.merge_update_track_list()
                 self._append_info_ui(
                     f"[串联] 已禁用解析：直接添加 {len(video_files)} 个视频文件"
@@ -73446,7 +74068,27 @@ class FFmpegBatchGUI:
         return input_files, file_index
 
 
-    def _add_input_options(self, cmd, input_files, main_video, sub_videos=None):
+    def _external_audio_loop_spec(self, enabled_tracks):
+        """画中画外部纯音频「循环铺满」未启用截取时，走输入级 -stream_loop -1 的路径集合。
+
+        判据＝外部纯音频（无同源视频轨）+ 勾循环 + 未截取 + 未倒放；
+        有截取时输入级循环会被链首 atrim 吞掉（必须图内 aloop 循环截取片段）；
+        倒放时 areverse 需缓冲到 EOF，遇 -stream_loop -1 无限流会卡死（必须图内有界循环）。
+        """
+        if not self.pip_enabled.get():
+            return set()
+        return {
+            normalize_path(t.file_path)
+            for t in enabled_tracks
+            if t.type == "audio"
+            and t.enc_settings.get("audio_loop_enabled")
+            and not t.enc_settings.get("trim_enabled", False)
+            and not t.enc_settings.get("audio_reverse", False)
+            and self._find_src_video_track(t) is None
+        }
+
+    def _add_input_options(self, cmd, input_files, main_video, sub_videos=None,
+                           loop_audio_paths=None):
         """添加 -i 及前置参数（-ss/-to、循环等）"""
         main_video_path = normalize_path(main_video.file_path)
         sub_paths = [normalize_path(sv.file_path) for sv in (sub_videos or [])]
@@ -73489,6 +74131,9 @@ class FFmpegBatchGUI:
                     # 总时长由 concat/xfade 自然得出，不再依赖末尾单一 -t 钳制。
                     _img_dur = _eff_image_display_duration(main_video.enc_settings)
                     cmd.extend(["-loop", "1", "-framerate", fps, "-t", f"{_img_dur:.3f}"])
+
+            elif loop_audio_paths and f_norm in loop_audio_paths:           # 外部纯音频循环（未截取）
+                cmd.extend(["-stream_loop", "-1"])
 
             elif sub_videos and f_norm in sub_paths:                        # 子视频循环
                 sv = next((sv for sv in sub_videos if normalize_path(sv.file_path) == f_norm), None)
@@ -73554,7 +74199,8 @@ class FFmpegBatchGUI:
         return enc, None
 
 
-    def _append_pip_single_audio(self, a_maps, a_enc, audio, file_index, map_count):
+    def _append_pip_single_audio(self, a_maps, a_enc, audio, file_index, map_count,
+                                 loop_total_duration=None):
         """画中画音频：把单条音频轨道的 -map + 编码参数追加进列表（与原多音轨逐轨逻辑一致）。
         a_maps/a_enc 为列表，调用方在合适位置 cmd.extend 它们。
 
@@ -73578,7 +74224,8 @@ class FFmpegBatchGUI:
         track_reverse = audio.enc_settings.get("audio_reverse", False)
         af_str = self._build_audio_filters(
             audio.enc_settings, include_trim=True, include_volume=True,
-            include_speed=True, include_reverse=track_reverse)
+            include_speed=True, include_reverse=track_reverse,
+            include_loop=True, loop_total_duration=loop_total_duration)
         enc = audio.enc_settings.get("encoder", "copy")
         sfx = audio_stream_suffix(map_count)
         if af_str:
@@ -73734,7 +74381,8 @@ class FFmpegBatchGUI:
         return "stream"
 
     def _free_audio_mix_node(self, audio_track, file_index, total_duration, label="fx0",
-                             norm_str="aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=48000"):
+                             norm_str="aformat=sample_fmts=fltp:channel_layouts=stereo,aresample=48000",
+                             loop_total_duration=None):
         """独立音频轨「混音进主音频」→ filter_complex 节点（标签 [label]）；None=查不到输入。
 
         与 _pip_sub_audio_node 同链序口径：自身滤镜(截取→adelay→变速→分段→soxr) → 归一 →
@@ -73752,7 +74400,9 @@ class FFmpegBatchGUI:
         audio_track.enc_settings["_file_path"] = audio_track.file_path
         _af = self._build_audio_filters(
             audio_track.enc_settings, include_trim=True, include_volume=True,
-            include_speed=True, include_reverse=audio_track.enc_settings.get("audio_reverse", False))
+            include_speed=True, include_reverse=audio_track.enc_settings.get("audio_reverse", False),
+            include_loop=bool(loop_total_duration and loop_total_duration > 0),
+            loop_total_duration=loop_total_duration)
         _parts = [_af] if _af else []
         _parts.append(norm_str)
         _parts.append("asetpts=PTS-STARTPTS")
@@ -73905,7 +74555,8 @@ class FFmpegBatchGUI:
                         _free_mix.append(sub)
                         continue
                     _dc += 1
-                    self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc)
+                    self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc,
+                                                  loop_total_duration=_aud_total)
                     continue
                 # 有视频控制（子视频同文件）→ 视频绑定（跟随窗口）永远优先；
                 # 绑定未选（default）时音频条目自身的输出方式才生效。
@@ -73919,7 +74570,8 @@ class FFmpegBatchGUI:
                         _free_mix.append(sub)
                         continue
                     _dc += 1
-                    self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc)
+                    self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc,
+                                                  loop_total_duration=_aud_total)
                     continue
                 (_rep_subs if _mode == "replace" else _mix_subs).append((sub, _venc))
             # replace 窗并集 → 主声一次性静音（仅当存在 replace 子声；BGM 不在此列）
@@ -73963,7 +74615,8 @@ class FFmpegBatchGUI:
             _fk = 0
             for _fa in _free_mix:
                 _flbl = f"fx{_fk}"
-                _fnode = self._free_audio_mix_node(_fa, file_index, _aud_total, label=_flbl)
+                _fnode = self._free_audio_mix_node(_fa, file_index, _aud_total, label=_flbl,
+                                                  loop_total_duration=_aud_total)
                 if _fnode is None:
                     continue  # 查不到输入 → 降级忽略
                 a_parts.append(_fnode)
@@ -73994,7 +74647,8 @@ class FFmpegBatchGUI:
                     _vm = self._pip_sub_video_enc(enabled_tracks, _audio)
                     if self._pip_audio_mode(_vm) == "ignore":
                         continue
-                self._append_pip_single_audio(a_maps, a_enc, _audio, file_index, _mc)
+                self._append_pip_single_audio(a_maps, a_enc, _audio, file_index, _mc,
+                                              loop_total_duration=_aud_total)
                 _mc += 1
             return a_parts, a_maps, a_enc
         # 有子视频用混音/替换：主视频音频需作为 filter_complex 节点 [amain] 参与 amix。
@@ -74049,7 +74703,8 @@ class FFmpegBatchGUI:
                     _free_mix.append(sub)
                     continue
                 _dc += 1
-                self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc)
+                self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc,
+                                              loop_total_duration=_aud_total)
                 continue
             # 有视频控制（子视频同文件）→ 视频绑定（跟随窗口）永远优先；
             # 绑定未选（default）时音频条目自身的输出方式才生效。
@@ -74063,7 +74718,8 @@ class FFmpegBatchGUI:
                     _free_mix.append(sub)
                     continue
                 _dc += 1
-                self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc)
+                self._append_pip_single_audio(a_maps, a_enc, sub, file_index, _dc,
+                                              loop_total_duration=_aud_total)
                 continue
             (_rep_subs if _mode == "replace" else _mix_subs).append((sub, _venc))
         if _rep_subs:
@@ -74094,7 +74750,8 @@ class FFmpegBatchGUI:
         _fk = 0
         for _fa in _free_mix:
             _flbl = f"fx{_fk}"
-            _fnode = self._free_audio_mix_node(_fa, file_index, _aud_total, label=_flbl)
+            _fnode = self._free_audio_mix_node(_fa, file_index, _aud_total, label=_flbl,
+                                                  loop_total_duration=_aud_total)
             if _fnode is None:
                 continue  # 查不到输入 → 降级忽略
             a_parts.append(_fnode)
@@ -74498,6 +75155,78 @@ class FFmpegBatchGUI:
             f"跳过 {skipped} 段：前一段时长探不到）"
             + ("；落位：" + "、".join(_placed) if _placed else ""))
 
+    def _match_sub_durations_to_main(self, sub_tracks, target_dur, lo=0.25, hi=4.0):
+        """时间总览「按主视频时长对齐变速」：强制主视频为目标，选中子视频向它看齐。
+
+        🔴 主视频**永远只是目标、绝不改动**：target_dur 由调用方取主视频有效时长，
+        本方法只改传入的 sub_tracks（总览已排除主视频）。
+        计算口径（与 `_get_effective_duration` / `TimelineOverviewDialog._collect` 同源）：
+          · 先各自按截取算「变速后有效时长」，乘回旧倍率还原「截取后、变速前」源时长，
+            new_speed = 源时长 / target_dur（钳到 [lo, hi]，见 `_speed_match_factor`）；
+          · 视频写 speed_enabled / speed_factor（setpts + 串行/嵌入音轨 atempo）；
+          · 音频写视频轨与同路径独立音频轨的 audio_speed_enabled / audio_speed_factor
+            （画中画子声读独立音频轨的这两个键）；
+          · 「变有界 1 次」：显示窗口统一 [show_start, show_start + target_dur]，
+            若开了循环控制则设 loop_mode=once，避免窗口外仍有无限循环语义。
+        返回 changed（成功条数）；时长探不到的条目跳过并计入日志。
+        """
+        _target = _opt_float(target_dur)
+        if not _target or _target <= 0:
+            self._append_info_ui("[时长对齐] 主视频有效时长探不到，未做任何改动。")
+            return 0
+        changed, skipped, clamped = 0, 0, []
+        for _t in (sub_tracks or []):
+            try:
+                _es = _t.enc_settings
+                if self._is_static_image(_t.file_path):
+                    _cur = _eff_image_display_duration(_es)
+                else:
+                    _raw = self._get_media_duration(
+                        _t.file_path,
+                        frame_align_fps=self._get_video_framerate(_t.file_path))
+                    _cur = self._get_effective_duration(_es, raw_duration=_raw)
+                _old_sp = ((_opt_float(_es.get("speed_factor"), 1.0) or 1.0)
+                           if _es.get("speed_enabled") else 1.0)
+                _res = _speed_match_factor(_cur, _old_sp, _target, lo, hi)
+            except Exception:
+                _res = None
+            if not _res:
+                skipped += 1
+                continue
+            _new_sp, _is_clamped = _res
+            _sfx = _ffsec(_new_sp)
+            _es["speed_enabled"] = True
+            _es["speed_factor"] = _sfx
+            _es["audio_speed_enabled"] = True
+            _es["audio_speed_factor"] = _sfx
+            # 同路径独立音频轨同步（画中画子声读 audio_speed_*，见 _pip_sub_audio_node）
+            _ap = normalize_path(getattr(_t, "file_path", "") or "")
+            if _ap:
+                for _at in (getattr(self, "merge_tracks", None) or []):
+                    if (getattr(_at, "type", None) == "audio"
+                            and getattr(_at, "enabled", True)
+                            and normalize_path(getattr(_at, "file_path", "") or "") == _ap):
+                        _aes = _at.enc_settings
+                        _aes["audio_speed_enabled"] = True
+                        _aes["audio_speed_factor"] = _sfx
+            # 「变有界 1 次」：起点不变，结束 = 起点 + 目标时长
+            _ws = _opt_float(_es.get("show_start")) or 0.0
+            _es["show_end"] = _ffsec(_ws + _target)
+            if _es.get("loop_enabled"):
+                _es["loop_mode"] = "once"
+            changed += 1
+            if _is_clamped:
+                clamped.append(f"{os.path.basename(_t.file_path or '')[:18]}({_sfx}x)")
+        self.merge_refresh_ui()
+        self._refresh_at_total_ref()
+        self._append_info_ui(
+            f"[时长对齐] 以主视频有效时长 {_ffsec(_target)}s 为目标，"
+            f"已为 {changed} 条子视频计算变速、同步音频并统一变有界 1 次"
+            + (f"；跳过 {skipped} 条（时长探不到）" if skipped else "")
+            + (f"；倍率已钳制到 [{_ffsec(lo)}, {_ffsec(hi)}]：{'、'.join(clamped)}"
+               if clamped else ""))
+        return changed
+
     def open_timeline_overview(self):
         """封装页「时间分配总览」入口：一条时间轴看全部片段（画中画专用）。
 
@@ -74692,7 +75421,8 @@ class FFmpegBatchGUI:
                              include_fade=True, include_loudnorm=True,
                              include_denoise=True, include_channel=True,
                              include_hp=True, include_lp=True,
-                             include_segments=True):
+                             include_segments=True,
+                             include_loop=False, loop_total_duration=None):
         """
         根据单个音频轨道的设置构建音频滤镜链（不含 -af 前缀）。
         返回滤镜字符串，若无滤镜则返回空字符串。
@@ -74728,6 +75458,26 @@ class FFmpegBatchGUI:
             if duration is not None and duration > 0:
                 filters.append(f"atrim=start={_ffsec(start_sec)}:duration={_ffsec(duration)}")
                 filters.append("asetpts=PTS-STARTPTS")
+
+        # 外部纯音频轨「循环铺满」·图内有界分支（仅导出侧 include_loop=True，预览不传 ⇒ 零影响）：
+        # 未截取/未倒放时循环已由输入级 -stream_loop -1 完成（见 _external_audio_loop_spec）；
+        # 有截取时输入级循环会被链首 atrim 吞掉；倒放时 areverse 遇无限流永不 EOF ⇒ 两者
+        # 都必须在图内对有界片段做 aloop（变速/音量/淡变/偏移等流式滤镜无需图内）。
+        # 链序：截取→(可选)重采样→aloop→有界收口→adelay→atempo；循环后再变速，
+        # 收口长度按变速倍率放大，使 atempo 后正好铺满 loop_total_duration。
+        if (include_loop and track_settings.get("audio_loop_enabled")
+                and (track_settings.get("trim_enabled", False)
+                     or track_settings.get("audio_reverse", False))
+                and (loop_total_duration and loop_total_duration > 0)):
+            _sp = max(_opt_float(track_settings.get("audio_speed_factor", "1.0"), 1.0), 0.01) \
+                  if track_settings.get("audio_speed_enabled", False) else 1.0
+            _loop_T = loop_total_duration * _sp
+            # aloop 按样本计数，无需固定 48000；采样率复用 auto 口径（平时保持源，选了才写）
+            _sr = audio_samplerate_value(track_settings)
+            if _sr:
+                filters.append(audio_soxr_resample_filter(track_settings) or f"aresample={_sr}")
+            filters.append("aloop=loop=-1:size=2000000000")
+            filters.append(f"atrim=0:{_ffsec(_loop_T)}")
 
         # 时间偏移对齐（音频整体延后 N 秒，用于配音与原声对齐）
         off = track_settings.get("audio_offset", 0)
@@ -75462,7 +76212,8 @@ class FFmpegBatchGUI:
         # 画中画模式下强制使用精准截取（由滤镜处理）
         self._add_hwaccel_params(cmd, main_video.enc_settings)
         main_video.enc_settings["precise_trim"] = True
-        cmd = self._add_input_options(cmd, input_files, main_video, sub_videos)
+        cmd = self._add_input_options(cmd, input_files, main_video, sub_videos,
+                                      loop_audio_paths=self._external_audio_loop_spec(enabled_tracks))
 
         main_idx = file_index[main_video.file_path]
 
@@ -77769,11 +78520,16 @@ class FFmpegBatchGUI:
         # 缩进用**假缩进**（序号列前缀），不改成 `show="tree headings"` —— 后者会引入 #0
         # 树列，与既有 7 列布局 / 斑马纹 / 组 tag 的 tag 优先级规则全面冲突。
         _grp_ui = {}
-        try:
-            _canvas_ui = (self._get_canvas_size(enabled_video_tracks[0])
-                          if enabled_video_tracks else None)
-        except Exception:
-            _canvas_ui = None
+        # 2026-12-22：画布尺寸只服务下方分组父行几何（_canvas_ui 仅此一处消费）。
+        # 没有分组时不再白算一次 —— 对禁用解析（轨道未 ffprobe）而言，这会是拖入列表时
+        # 唯一残留的同步 ffprobe（主视频尺寸），把「直接计算列表」又拖慢几秒。
+        _canvas_ui = None
+        if _grp_members_ui:
+            try:
+                _canvas_ui = (self._get_canvas_size(enabled_video_tracks[0])
+                              if enabled_video_tracks else None)
+            except Exception:
+                _canvas_ui = None
         if _canvas_ui:
             for _g, _ms in _grp_members_ui.items():
                 _geo = None
@@ -78633,6 +79389,7 @@ class FFmpegBatchGUI:
             #   条件与 `_group_output_label_for_tap` 同口径：组标签形如 `v_grp_<gid>_<n>`。
             overlay_group_label=(tap_label
                                 if re.match(r"^v_grp_(.+)_\d+$", tap_label or "") else None),
+            allow_multipass=False,   # 封装页视频节点/组父行不显示 2-Pass
         )
 
     # ---------- 组父行 = 独立素材：设置的**投影读写**（2026-10-16）----------
@@ -81326,6 +82083,23 @@ class FFmpegBatchGUI:
                              and self._audio_out_mode(_pv_main_a) == "ignore")
         except Exception:
             _main_ignored = False
+        # 主声截取终点 `_a_esec` 跟**主音频条目的成片口径**（2026-12-25 用户实报：预览到第 2 段
+        # 没声音、成片正常）。成片主声走 `_build_audio_filters(主音频.enc_settings)` ⇒
+        # `atrim=start=音频trim_start[:end=音频trim_end]`；主音频条目没填截取终点就是整条音轨。
+        # 预览原来照主**视频**的 `_esec` 去截主声（本工程视频 0.133333..5.2、音频
+        # 0.133333..空）⇒ 主声 5.066667 后被 apad 垫成静音。有同源音频条目（`_pv_main_a`）
+        # 时取其 trim_enabled/trim_end；没有（主视频自带声）才退回主视频 `_esec`（原口径不变）。
+        _a_esec = _esec
+        if _pv_main_a is not None:
+            try:
+                _a_enc = _pv_main_a.enc_settings or {}
+                if _a_enc.get("trim_enabled", False):
+                    _a_te = str(_a_enc.get("trim_end", "") or "").strip()
+                    _a_esec = time_to_seconds(_a_te) if _a_te else None
+                else:
+                    _a_esec = None
+            except Exception:
+                _a_esec = _esec
         _pm = "volume=0," if _main_ignored else ""
         # ---- 主声音色链（2026-11-02 第 3 项）----
         # 此前主声是裸 `anull`（或只有 atrim 直通），而**同一张图里**的子声走
@@ -81383,7 +82157,8 @@ class FFmpegBatchGUI:
                     # 【音频必须与主视频同段同归零】主视频走了 trim=start=_ssec[,end=_esec],setpts=PTS-STARTPTS，
                     # 音频若只 anull 直通 → 从素材 0 秒起播（用户实测：画面跳到 143s，音乐却从头放）。
                     # 本路径不给播放器 --start，主视频与主音频同源同时间轴 → atrim 用与 trim **完全相同**的
-                    # start/end 即精确对齐；末端再按 [vo] 的 _main_end_dur 等长收尾（apad 防比画面短）。
+                    # start/end 即精确对齐（end 跟主音频条目成片口径 `_a_esec`，见上）；末端按 [vo] 同口径
+                    # 收尾（`max(_main_end_dur, _pv_total)`；apad 防比画面短）。
                     # 仅在「启用主视频截取 且 非管道模式」时替换：管道模式音频段整段被
                     # _lavfi_complex_to_ffmpeg_pipe 删除、无需校准（无论无链的相对终点还是
                     # 有链 out_mode 的绝对 trim）→ 保持 anull 直通 = 与旧行为逐字节一致；
@@ -81391,14 +82166,18 @@ class FFmpegBatchGUI:
                     _a_tr = []
                     if _ssec is not None:
                         _a_tr.append(f"start={_ssec}")
-                    if _esec is not None:
-                        _a_tr.append(f"end={_esec}")
+                    if _a_esec is not None:
+                        _a_tr.append(f"end={_a_esec}")
                     _a_chain = f"atrim={':'.join(_a_tr)},asetpts=PTS-STARTPTS"
-                    if _main_end_dur and _main_end_dur > 0:
-                        _a_chain += (f",atrim=0:{_ffsec(_main_end_dur)},"
-                                     f"apad=whole_dur={_main_end_dur:.3f}")
+                    # 收尾时长与 [vo] 的 `_pv_trim_dur` 同口径：子视频窗口延长了时间轴时主声也要
+                    # 铺到总长（原来截在 `_main_end_dur`=5.066667 ⇒ 第 2 段起 atrim 截死 + apad
+                    # 静音，用户 2026-12-25 实报）。
+                    _a_dur = max(_main_end_dur or 0.0, _pv_total or 0.0)
+                    if _a_dur > 0:
+                        _a_chain += (f",atrim=0:{_ffsec(_a_dur)},"
+                                     f"apad=whole_dur={_a_dur:.3f}")
                     fg.raw(f"[aid1]{_pm}{_a_chain}{_pv_main_tone}"
-                           f"{_pv_main_fade(_main_end_dur)}[ao]")
+                           f"{_pv_main_fade(_a_dur)}[ao]")
                 else:
                     fg.raw(f"[aid1]{_pm}anull{_pv_main_tone}{_pv_main_fade_abs}[ao]")
         else:
@@ -81429,8 +82208,8 @@ class FFmpegBatchGUI:
                 _a_tr = []
                 if _ssec is not None:
                     _a_tr.append(f"start={_ssec}")
-                if _esec is not None:
-                    _a_tr.append(f"end={_esec}")
+                if _a_esec is not None:
+                    _a_tr.append(f"end={_a_esec}")
                 _a_chain = f"atrim={':'.join(_a_tr)},asetpts=PTS-STARTPTS" if _a_tr else "anull"
                 if _T and _T > 0:
                     _a_chain += f",atrim=0:{_ffsec(_T)},apad=whole_dur={_T:.3f}"
@@ -83381,11 +84160,14 @@ class FFmpegBatchGUI:
         # 2026-11-18：质量档标签按当前码控显示，与 _apply_quick_speed_tier 的写入
         # 目标一致（此前写死 "CRF"，在 CQ/GQ 模式下看着别扭，功能本身没坏）。
         # bitrate/compression 无质量滑块、写进 crf_value 那份，故仍显示 CRF。
+        # 2026-12-17：数值按当前编码器换算（libx265 +5），与写入点同一函数、同一口径。
         rc = self.video_encoder.rate_control_type.get()
+        encoder = self.video_encoder.vcodec.get()
         quality_name = {"cq": "CQ", "global_quality": "Global Quality"}.get(rc, "CRF")
         for i, (name, crf) in enumerate(QUICK_SPEED_TIERS):
             val = self._quick_speed_preset_value(i)
-            label = "%s  %s  ·  %s %d" % (name, val if val else "(不适用)", quality_name, crf)
+            shown = quick_quality_value(crf, encoder)
+            label = "%s  %s  ·  %s %d" % (name, val if val else "(不适用)", quality_name, shown)
             if val:
                 menu.add_command(label=label,
                                  command=lambda t=i: self._apply_quick_speed_tier(t))
@@ -83425,7 +84207,9 @@ class FFmpegBatchGUI:
             return
         enc = self.video_encoder
         enc.preset.set(val)
-        crf = QUICK_SPEED_TIERS[tier][1]
+        # 2026-12-17：基准值按当前编码器换算——libx265 走 x265 刻度 +5，
+        # 其余（x264 / CQ / GQ / 硬件 HEVC）原值。菜单 label 同函数，显示即写入。
+        crf = quick_quality_value(QUICK_SPEED_TIERS[tier][1], enc.vcodec.get())
         rc = enc.rate_control_type.get()
         if rc == "cq":
             enc.cq_value.set(crf)
@@ -85894,7 +86678,8 @@ class FFmpegBatchGUI:
                             overlay_group_fx_key=None, overlay_group_label=None,
                             material_label=None,
                             overlay_visual_callback=None, pad_visual_callback=None,
-                            tile_callback=None, tile_inside_callback=None):
+                            tile_callback=None, tile_inside_callback=None,
+                            allow_multipass=True):
         # 2026-09-23：本编辑器被三处共用（封装页轨道设置 / 转换页水印编辑器 /
         # 队列任务水印编辑）→ 主视频作用域由调用方声明：'merge'=封装页（默认，
         # 与既有行为一致）、'convert'=转换页；队列语境经 canvas_file/main_settings_ctx
@@ -85918,7 +86703,8 @@ class FFmpegBatchGUI:
                 # 本编辑器被三处共用 → 容器按调用方声明的 page_scope 取
                 container_provider=(lambda: self.merge_container.get()
                                     if page_scope == "merge"
-                                    else self.output_container.get()))
+                                    else self.output_container.get()),
+                allow_multipass=allow_multipass)
             enc_frame.pack(fill=tk.X, padx=5, pady=5)
             enc_frame.set_settings(initial_settings)
 
@@ -87438,7 +88224,8 @@ class FFmpegBatchGUI:
             is_concat_mode=self.concat_enabled.get(),
             canvas_file=_canvas_file,   # 子视频显示时段预览=封装页主视频
             main_video_size=_main_video_size,
-            pip_subctrl=(self.pip_enabled.get() and is_main)   # 画中画主视频 → 「子视频控制」页
+            pip_subctrl=(self.pip_enabled.get() and is_main),   # 画中画主视频 → 「子视频控制」页
+            allow_multipass=False,   # 2026-12-23：封装页轨道设置不显示 2-Pass/多遍
         )
     
     
@@ -87982,6 +88769,22 @@ class FFmpegBatchGUI:
 
             ttk.Label(trim_frame, text="注意：启用截取后，编码器将自动改为非 copy 格式（如 aac）", foreground="gray").grid(row=4, column=0, columnspan=3, sticky="w", padx=5, pady=5)
 
+            # 外部纯音频「循环铺满」（仅画中画模式的导出命令）：左列截取块下独立成组，醒目；
+            # 预览不含循环，tooltip 明示。
+            _is_external_audio = (not is_node) and (self._find_src_video_track(track) is None)
+            loop_var = tk.BooleanVar(value=bool(track.enc_settings.get("audio_loop_enabled", False)))
+            if is_pip and _is_external_audio:
+                _lp_frame = ttk.LabelFrame(left_col, text="音频循环（仅画中画外部音频）", padding="6")
+                _lp_frame.pack(fill=tk.X, pady=(6, 2))
+                _lp_cb = ttk.Checkbutton(_lp_frame, text="循环铺满时长", variable=loop_var)
+                _lp_cb.pack(side=tk.LEFT, padx=5)
+                ToolTip(_lp_cb,
+                        "将音频循环铺满时间轴总长，可与变速/开始·结束同时使用：\n"
+                        "• 未启用截取：输入级 -stream_loop -1（不改采样率，copy 可直接封装）\n"
+                        "• 启用截取：图内 aloop 循环截取后的片段（需重编码）\n"
+                        "只作用于导出命令，预览不含此循环效果，请以正式输出为准。",
+                        wraplength=440)
+
             # ---- 右列容器（高级音频区之下：上：偏移，下：分段效果） ----
             right_column = ttk.Frame(right_col)
             right_column.pack(fill=tk.X, pady=(8, 2))
@@ -88129,6 +88932,7 @@ class FFmpegBatchGUI:
                     "fade_out": fade_out_var.get().strip(),
                     "audio_offset": offset_var.get().strip() or "0",
                     "audio_free_end": free_end_var.get().strip(),
+                    "audio_loop_enabled": bool(loop_var.get()) if (is_pip and _is_external_audio) else False,
                     "disposition": disp_var.get(),
                     "loudnorm_enabled": loudnorm_enabled_var.get(),
                     "loudnorm_i": loudnorm_i_norm(loudnorm_i_var.get())[1],
@@ -88523,16 +89327,25 @@ class FFmpegBatchGUI:
         # 根据模式计算总时长（含截取+变速），用于进度条
         concat_mode = self.concat_enabled.get()
         pip_mode = self.pip_enabled.get()
+        # 2026-12-22（Q-286 base 同款·禁用解析）：不探测时长、不显示进度提示。
+        # 禁用解析的轨道从未 ffprobe 过，这里逐段 _get_media_duration 会拉起 N 次 ffprobe，
+        # 点「开始合并」后要空等几秒（冷盘更久）才起 FFmpeg。与 C 版第二刀同口径：
+        # 无进度分母 ⇒ 循环里不写 [进度]、完成也不写 [进度] 行，直接开始合并。
+        _skip_dur_probe = bool(concat_mode) and (
+            self._merge_probe_skipped() or any(
+                t.enc_settings.get("_no_probe", False)
+                for t in self.merge_tracks if t.enabled and t.type == "video"))
         if concat_mode:
             # 串行合并：累加所有视频轨道的有效时长
             total_duration = 0.0
-            for t in self.merge_tracks:
-                if t.enabled and t.type == "video":
-                    dur = self._get_media_duration(t.file_path)
-                    if dur is not None:
-                        eff = self._get_effective_duration(t.enc_settings, dur)
-                        if eff is not None and eff > 0:
-                            total_duration += eff
+            if not _skip_dur_probe:
+                for t in self.merge_tracks:
+                    if t.enabled and t.type == "video":
+                        dur = self._get_media_duration(t.file_path)
+                        if dur is not None:
+                            eff = self._get_effective_duration(t.enc_settings, dur)
+                            if eff is not None and eff > 0:
+                                total_duration += eff
         elif pip_mode:
             # 画中画：与转换端 -t 同口径（`_pip_timeline_extent`）——子视频接龙/循环把
             # 时间轴延长到主视频之外时，进度必须用延长后的总长（否则 100% 后还在转）。
@@ -88608,8 +89421,10 @@ class FFmpegBatchGUI:
             merge_task.is_finished = True
             if merge_task.start_time is not None:
                 merge_task.elapsed_time = time.time() - merge_task.start_time
-            # 重置进度（转码结束或失败），传入 merge_task 以显示耗时
-            self.update_progress(current=0, total=0, task=merge_task, log_progress=True)
+            # 重置进度（转码结束或失败），传入 merge_task 以显示耗时；
+            # 禁用解析任务没有时长分母 → 不写 [进度] 行（用户：不需要进度提示）。
+            if not _skip_dur_probe:
+                self.update_progress(current=0, total=0, task=merge_task, log_progress=True)
             self.root.after(0, lambda: self.merge_btn.config(state="normal"))
             if hasattr(self, '_merge_temp_files'):
                 self._cleanup_temp_files(self._merge_temp_files)
@@ -90050,6 +90865,21 @@ class FFmpegBatchGUI:
         仍走 `_preview_with_settings` 重建图 —— 全程不反解析命令文本。
         """
         cmd_str = self.cmd_preview.get(1.0, tk.END).strip()
+        # 文件级 2-Pass 由队列执行器两遍衔接，没有可供编辑器编辑的单条命令
+        try:
+            _s = self.get_current_settings()
+            if (_s.get("multipass_mode") == "file"
+                    and _s.get("rate_control_type") == "bitrate"
+                    and _s.get("encoder") in _MP_FILE_ENCODERS
+                    and not _s.get("only_audio")):
+                alert_if(True, "提示",
+                         "文件级 2-Pass 由队列执行器自动跑「第 1 遍统计 → 第 2 遍编码」，"
+                         "没有可单独编辑/运行的单条命令。\n"
+                         "请添加任务并启动队列；若要手工编辑命令，请先关闭多遍勾选。",
+                         'info', parent=self.root)
+                return
+        except Exception:
+            pass
         _ph = ("{input}" in cmd_str) or ("{output}" in cmd_str)
         if alert_if(not cmd_str or cmd_str.startswith("请选择输入文件") or _ph,
                     "提示",
@@ -91789,16 +92619,21 @@ class FFmpegBatchGUI:
         # 分段拼接页
         segment_tab = ttk.Frame(param_notebook)
         param_notebook.add(segment_tab, text="分段拼接")
-        seg_control_frame = ttk.Frame(segment_tab)
-        seg_control_frame.pack(fill=tk.X, pady=10)
+        # 块边框（对齐 C 版分段页，带标题「分段拼接」）；expand 让框高与其他页一致。
+        # padding/outer pady 保持与其他页的 LabelFrame 相同(5)，内层 pady 从 10 改 0：
+        # 实测首行控件顶部与其他有标题页同高（50px），不再多出 10px 空隙。
+        seg_body = ttk.LabelFrame(segment_tab, text="分段拼接", padding="5")
+        seg_body.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        seg_control_frame = ttk.Frame(seg_body)
+        seg_control_frame.pack(fill=tk.X, pady=0)
         ttk.Checkbutton(seg_control_frame, text="启用分段拼接模式 (将忽略『截取片段』设置)",
                         variable=self.segment_enabled).pack(side=tk.LEFT, padx=5)
         ttk.Button(seg_control_frame, text="打开分段设置...",
                    command=self.open_segment_editor).pack(side=tk.LEFT, padx=10)
 
         # 第 2 行：智能切割入口（2026-10-21）
-        seg_row2 = ttk.Frame(segment_tab)
-        seg_row2.pack(fill=tk.X, pady=(0, 4))
+        seg_row2 = ttk.Frame(seg_body)
+        seg_row2.pack(fill=tk.X, pady=5)
         _seg_smart_chk = ttk.Checkbutton(
             seg_row2, text="智能切割（每段只重编码首尾GOP，中间无损复制）",
             variable=self.segment_smart_cut)
@@ -91817,8 +92652,7 @@ class FFmpegBatchGUI:
                 "没勾就直接报错（更多设置 → 输出默认）。",
                 wraplength=560)
 
-        ttk.Label(segment_tab, text="勾选启用后，视频将按片段列表裁剪并拼接，所有片段使用相同的全局编码/滤镜设置。\n\n"
-                                   "   建议使用（mpv、PotPlayer）等播放器打开视频，定位并获取精确到毫秒的时间。\n\n"
+        ttk.Label(seg_body, text="   勾选启用后，视频将按片段列表裁剪并拼接，所有片段使用相同的全局编码/滤镜设置。\n\n"
                                    "   典型用途：简单混剪、去中间广告、提取精华片段等。",
                   foreground="grey", wraplength=1100, justify=tk.LEFT).pack(anchor=tk.W, padx=10, pady=(5,0))
     
@@ -92294,6 +93128,10 @@ class SegmentEditor:
         # 避免合并命令因重复输入路径而爆栈；代价是队列多出 N 条任务。
         self.quick_split_queue_var = tk.BooleanVar(value=False)
 
+        # 智能切割二级开关（2026-12-19）：默认关且置灰；勾选「分开队列」后才解锁。
+        # 再勾本项 → 发送「快速」变「智能」（强制 copy 自动推断编码器）、导出脚本整组置灰。
+        self.seg_smart_cut_var = tk.BooleanVar(value=False)
+
         # 随机抽段（2026-09-24）：从已检测出的分段里抽 N 段保留、其余删除。
         # 最短默认 0.5 与检测回填的最小段长一致，避免「列表里看得见却抽不到」。
         self.rnd_min_var = tk.StringVar(value="0.5")
@@ -92593,9 +93431,23 @@ class SegmentEditor:
                         value="trim", command=self._on_precise_mode_change).pack(side=tk.LEFT)
         ttk.Radiobutton(row1, text="双-ss", variable=self.precise_mode_var,
                         value="combo", command=self._on_precise_mode_change).pack(side=tk.LEFT, padx=(4, 0))
-        cb_split = ttk.Checkbutton(row1, text="分开队列", variable=self.quick_split_queue_var)
+        cb_split = ttk.Checkbutton(row1, text="分开队列", variable=self.quick_split_queue_var,
+                                   command=self._on_split_queue_change)
         cb_split.pack(side=tk.LEFT, padx=(12, 0))
         self.cb_split = cb_split
+        # 智能切割二级开关（2026-12-19）：默认灰，勾「分开队列」才解锁；
+        # 再勾本项 → 发送「快速」变「智能」、导出脚本整组置灰。
+        self.seg_smart_cut_chk = ttk.Checkbutton(
+            row1, text="智能切割", variable=self.seg_smart_cut_var,
+            state="disabled", command=self._on_seg_smart_cut_change)
+        self.seg_smart_cut_chk.pack(side=tk.LEFT, padx=(8, 0))
+        ToolTip(self.seg_smart_cut_chk,
+                "二级开关：先勾「分开队列」解锁本项，再勾本项启用智能切割。\n"
+                "启用后「发送到队列·快速」变「智能」：每段只重编码首尾 GOP、中间 -c copy，\n"
+                "帧级精准且快（编码器自动跟随源，无需手动改）。\n"
+                "「导出为脚本」整组变灰——智能切割是多步管线，无法导出为单条命令。\n"
+                "要求：源为 H.264/H.265 且恒定帧率；不满足时自动回退重编码拼接。",
+                wraplength=520)
         ToolTip(cb_split,
                 "只影响「发送到队列」；「导出为脚本」恒为「一段一条命令」，与本项无关。\n"
                 "• 快速 (copy)：不勾选=合成 1 条队列任务（命令里每段重复一次输入路径，"
@@ -92612,13 +93464,15 @@ class SegmentEditor:
         row2.pack(fill=tk.X)
 
         ttk.Label(row2, text="发送到队列").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(row2, text="快速", command=self.send_quick_to_queue, width=5).pack(side=tk.LEFT, padx=2)
+        self.send_quick_btn = ttk.Button(row2, text="快速", command=self.send_quick_to_queue, width=5)
+        self.send_quick_btn.pack(side=tk.LEFT, padx=2)
         ttk.Button(row2, text="精确", command=self.send_precise_to_queue, width=5).pack(side=tk.LEFT, padx=2)
 
         ttk.Separator(row2, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6, pady=2)
 
         lbl_export = ttk.Label(row2, text="导出为脚本")
         lbl_export.pack(side=tk.LEFT, padx=(0, 4))
+        self.export_group_widgets = [lbl_export]   # 智能切割启用时整组置灰
         ToolTip(lbl_export,
                 "导出为脚本时**恒为分开**：脚本就是一行一条命令顺序执行，"
                 "合并成单命令反而更难排查和复用。\n"
@@ -92626,8 +93480,11 @@ class SegmentEditor:
                 "• 快速：每段一条 `ffmpeg -ss 开始 -to 结束 -i 输入 -c copy 输出`。\n"
                 "• 精确：每段一条按右侧「精确方式」生成的完整编码命令（trim 滤镜 / 双 -ss）。",
                 wraplength=560)
-        ttk.Button(row2, text="快速", command=self.export_quick_script, width=5).pack(side=tk.LEFT, padx=2)
-        ttk.Button(row2, text="精确", command=self.export_precise_script, width=5).pack(side=tk.LEFT, padx=2)
+        btn_export_quick = ttk.Button(row2, text="快速", command=self.export_quick_script, width=5)
+        btn_export_quick.pack(side=tk.LEFT, padx=2)
+        btn_export_precise = ttk.Button(row2, text="精确", command=self.export_precise_script, width=5)
+        btn_export_precise.pack(side=tk.LEFT, padx=2)
+        self.export_group_widgets.extend([btn_export_quick, btn_export_precise])
 
         # ---- 确定 / 取消（右列底部，右对齐；2026-09-24 从整行按钮移入右列） ----
         okcancel_row = ttk.Frame(right_col)
@@ -92686,6 +93543,93 @@ class SegmentEditor:
         except Exception:
             # 置灰失败不能影响模式切换本身（UI 状态只是提示，发送逻辑各自独立判定）
             pass
+        # 双-ss 强制勾选分开队列（或切回 trim 恢复原值）后，同步智能切割复选框的解锁态
+        self._on_split_queue_change()
+
+    # ---------- 智能切割二级开关联动（2026-12-19） ----------
+    def _on_split_queue_change(self):
+        """「分开队列」→ 解锁/置灰「智能切割」复选框。
+
+        分开队列勾选 → 智能可勾；取消 → 智能置灰并清掉勾选（连带的快速按钮/导出组一并恢复）。
+        """
+        chk = getattr(self, "seg_smart_cut_chk", None)
+        if chk is None:
+            return
+        split_on = bool(self.quick_split_queue_var.get())
+        try:
+            chk.configure(state="normal" if split_on else "disabled")
+        except Exception:
+            pass
+        if not split_on and self.seg_smart_cut_var.get():
+            self.seg_smart_cut_var.set(False)
+            self._apply_seg_smart_cut_ui(False)
+
+    def _on_seg_smart_cut_change(self):
+        """「智能切割」勾选 → 切换发送「快速」按钮文字 + 导出脚本组置灰。"""
+        self._apply_seg_smart_cut_ui(bool(self.seg_smart_cut_var.get()))
+
+    def _apply_seg_smart_cut_ui(self, on):
+        """智能切割启用态落到 UI：快速→智能（command 换 send_smart_to_queue）、导出组置灰。"""
+        btn = getattr(self, "send_quick_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(text="智能" if on else "快速",
+                              command=self.send_smart_to_queue if on else self.send_quick_to_queue)
+            except Exception:
+                pass
+        for w in getattr(self, "export_group_widgets", []) or []:
+            try:
+                w.configure(state="disabled" if on else "normal")
+            except Exception:
+                pass
+
+    def send_smart_to_queue(self):
+        """智能切割分段：逐段发独立任务，强制 encoder=copy 触发自动推断（见 _smart_cut_precheck）。
+
+        前置：本方法只在「分开队列 + 智能切割」都勾选时可点（UI 联动保证）。
+        源非 H.264/H.265 等不满足时，队列里的 _smart_cut_precheck 会拒绝并回退重编码拼接。
+        """
+        input_file = self.app.input_file.get().strip()
+        if alert_if(not _source_ready(input_file), "错误", "请先在主界面选择输入文件", 'error'):
+            return
+        if alert_if(not self.segments, "提示", "片段列表为空", 'info'):
+            return
+
+        base_settings = self.app.get_current_settings()
+        base_settings.pop("watermark", None)   # 移除水印（保留其它滤镜）
+        base_settings["encoder"] = "copy"      # 强制 copy —— 智能切割自动推断同族软件编码器
+        base_settings["trim_enabled"] = True
+        base_settings["segment_enabled"] = False
+        base_settings.pop("segments", None)
+
+        output_dir = self.app.output_dir.get().strip()
+        if not output_dir or not os.path.exists(output_dir):
+            output_dir = os.path.dirname(input_file)
+        basename = os.path.splitext(os.path.basename(input_file))[0]
+        container = base_settings.get("output_container", "mp4")
+
+        count = 0
+        for i, seg in enumerate(self.segments, start=1):
+            start = time_to_seconds(seg["start"])
+            end = time_to_seconds(seg["end"])
+            if start is None or end is None or start >= end:
+                self.app._append_info_ui(
+                    f"[智能切割] 第 {i} 段时间无效，已跳过: {seg['start']}→{seg['end']}")
+                continue
+            settings = base_settings.copy()
+            settings["trim_start"] = seg["start"]
+            settings["trim_end"] = seg["end"]
+            settings["combo_seek"] = False
+            settings["precise_trim"] = False
+            settings["smart_cut"] = True
+            settings["output_dir"] = output_dir
+            settings["custom_output_name"] = f"{basename}_seg{i:03d}.{container}"
+            if self.app.add_task(input_file, settings):
+                count += 1
+        self.app.update_task_list()
+        self.app._append_info_ui(
+            f"已添加 {count} 个智能切割分段任务到队列（逐段独立任务，编码器自动跟随源）")
+        messagebox.showinfo("成功", f"已添加 {count} 个智能切割分段任务到队列")
 
     def send_quick_to_queue(self):
         input_file = self.app.input_file.get().strip()
@@ -100094,6 +101038,8 @@ class TimelineOverviewDialog(tk.Toplevel):
         self.info_var = tk.StringVar(value="")
         self.hint_var = tk.StringVar(value="")
         self.shift_var = tk.StringVar(value="0.5")   # 整体平移 Δ（秒）
+        self.match_lo_var = tk.StringVar(value="0.25")  # 「按主视频时长对齐变速」倍率下限
+        self.match_hi_var = tk.StringVar(value="4.0")   # 「按主视频时长对齐变速」倍率上限
         self.sel_var = tk.StringVar(value="")        # 底部「已选 N 段」
         self.audio_mode_var = tk.StringVar(value="")  # 「声音」下拉（按选中行 = 视频/音频 两套档位）
         self.snap_enabled = tk.BooleanVar(value=True)   # 自动吸附（默认开）
@@ -100156,7 +101102,9 @@ class TimelineOverviewDialog(tk.Toplevel):
         ToolTip(self._redo_btn, "重做上一步被撤销的改动")
 
         body = ttk.Frame(main)
-        body.pack(fill=tk.BOTH, expand=True, pady=(8, 6))
+        # 🔴 pack 顺序＝空间分配优先级：body 必须**最后** pack（见 _build_ui 末尾），
+        # 否则多选时右栏 info_var 变高会把 body 的 reqheight 撑大，先分配的 body 吃掉
+        # 窗口高度，后 pack 的底部按钮行（bottom / oc / oc2 / oc3）逐行被裁掉。
 
         left = ttk.Frame(body)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -100426,6 +101374,34 @@ class TimelineOverviewDialog(tk.Toplevel):
                 "一键混音（All）：所有子视频的「音频模式」设为「混音」——子声并入主声，\n"
                 "不再单独出一条轨；子视频本身没音轨时自动跳过。")
 
+        # ----- 第三行：按主视频时长对齐变速（2026-12-26 用户拍板）-----
+        # 🔴 强制主视频为目标，不提供目标选择：主视频有效时长（含其截取/变速）即基准，
+        # 只计算选中的子视频；主视频本身绝不改动，也不必选中它。
+        oc3 = ttk.Frame(main)
+        oc3.pack(fill=tk.X, pady=(4, 0))
+        ttk.Label(oc3, text="变速对齐：").pack(side=tk.LEFT)
+        _b_match = ttk.Button(oc3, text="按主视频时长对齐变速", width=20,
+                              command=self._match_duration_by_speed)
+        _b_match.pack(side=tk.LEFT, padx=(0, 6))
+        self.match_btn = _b_match
+        ToolTip(_b_match,
+                "🔴 强制以【主视频】的目标时长为基准（主视频本身绝不改动，也不必选中它）：\n"
+                "• 先选中要计算的子视频（Ctrl / Shift 多选；不选主视频），再点本按钮；\n"
+                "• 每条按「还原旧倍率后的截取源时长 ÷ 主视频有效时长」算新倍率，\n"
+                "  素材偏短就放慢、偏长就加快，让各条时长大致等于主视频；\n"
+                "• 音视频同步：视频 setpts、音频 atempo（含同路径独立音频轨）写同一倍率；\n"
+                "• 统一变有界 1 次：每条显示窗口设为 [起点, 起点 + 主视频时长]，\n"
+                "  原本开了循环控制的改为「1 次」，不再无限循环 / 铺满；\n"
+                "• 超出「倍率」范围的会钳制并在日志里报实际偏差；一次操作可撤销。",
+                wraplength=460)
+        ttk.Label(oc3, text="倍率:").pack(side=tk.LEFT)
+        ttk.Entry(oc3, textvariable=self.match_lo_var, width=5).pack(side=tk.LEFT, padx=(2, 2))
+        ttk.Label(oc3, text="～").pack(side=tk.LEFT)
+        ttk.Entry(oc3, textvariable=self.match_hi_var, width=5).pack(side=tk.LEFT, padx=(2, 0))
+
+        # 最后 pack 主体：窗口变矮时优先压画布（画布自带垂直滚动条），
+        # 底部两行批量按钮 + 变速对齐行始终完整可见。
+        body.pack(fill=tk.BOTH, expand=True, pady=(8, 6))
 
     # ---------- 数据收集（只读） ----------
     def _collect(self):
@@ -100762,6 +101738,33 @@ class TimelineOverviewDialog(tk.Toplevel):
 
     def _sel_none(self):
         self._set_sel([])
+
+    def _match_duration_by_speed(self):
+        """「按主视频时长对齐变速」入口：强制主视频为目标，选中子视频向它看齐。
+
+        只走 `_run_batch`（快照 → 执行 → 一步撤销 → 日志 → `_reload()`），不复制写回逻辑。
+        """
+        _idxs = self._sel_rows()      # 只含可编辑行，主视频天然被排除
+        if not _idxs:
+            alert_if(True, "提示",
+                     "请先选中要计算的子视频（主视频自动作为目标，不必也不应选中它）。",
+                     'info', parent=self)
+            return
+        _main = next((r for r in self.rows if r["kind"] == "main"), None)
+        _target = _main["dur"] if _main else None
+        if not _target or _target <= 0:
+            alert_if(True, "提示", "主视频有效时长探不到，无法计算变速。", 'info', parent=self)
+            return
+        _lo = _opt_float(self.match_lo_var.get(), 0.25)
+        _hi = _opt_float(self.match_hi_var.get(), 4.0)
+        if _lo is None or _lo <= 0 or _hi is None or _hi < _lo:
+            alert_if(True, "提示", "倍率范围无效：请填正数，且下限 ≤ 上限。",
+                     'info', parent=self)
+            return
+        _tracks = [self.rows[i]["track"] for i in _idxs]
+        self._run_batch("按主视频时长对齐变速",
+                        lambda: self.app._match_sub_durations_to_main(
+                            _tracks, _target, _lo, _hi))
 
     # ---------- 绘制 ----------
     def _tx(self, t):
@@ -101239,7 +102242,13 @@ class TimelineOverviewDialog(tk.Toplevel):
             else:
                 _lines.append("结束：含无界段（一直显示到输出结束 / 组内末端）")
             _lines.append("—")
-            for j in _idxs:
+            # 🔴 明细最多列 6 条：右栏 LabelFrame 的最小高度会撑大 body 的 reqheight，
+            # 选几十条时逐条追加会把底部按钮行挤出窗口（用户 2026-12-26 实测反馈）。
+            _max_lines = 6
+            for _k, j in enumerate(_idxs):
+                if _k >= _max_lines:
+                    _lines.append("… 其余 %d 条（共 %d 段）" % (len(_idxs) - _max_lines, len(_idxs)))
+                    break
                 _r = self.rows[j]
                 _lines.append("%s：%s ~ %s" % (
                     _r["name"], _ffsec(_r["ws"]), self._row_end_text(_r)))
@@ -104269,6 +105278,7 @@ class CommandTreeEditor:
                     material_label=_label,
                     # 三个「无轨」入口的实现（不做的话它们会弹「缺少轨道索引」）
                     **_vis_cb,
+                    allow_multipass=False,   # 封装页命令编辑器不显示 2-Pass/多遍
                 )
             except Exception as _e:
                 messagebox.showerror("打开视频轨道设置失败", str(_e), parent=self.win)
@@ -107255,6 +108265,18 @@ class CommandTreeEditor:
                     "命令长度 %s 超过内部上限 %s，无法运行。\n请精简滤镜链或缩短路径。"
                     % (format(len(s), ","), format(CMD_LIMIT_PROC, ",")), 'error', parent=self.win):
             return
+        # 文件级 2-Pass 第 2 遍单跑拦截：缺第 1 遍统计文件时自动补跑第 1 遍完成衔接
+        _mp = self.app._twopass_detect_pass2(argv)
+        if _mp and not self.app._twopass_stats_ready(_mp[0], _mp[1]):
+            if not messagebox.askyesno(
+                    "文件级 2-Pass 衔接",
+                    "这是文件级 2-Pass 的第 2 遍命令，但 %TEMP% 下缺少第 1 遍的统计文件\n"
+                    "（%s），单独运行会报 unable to open file。\n\n"
+                    "是否由程序自动派生第 1 遍、生成统计文件后再执行第 2 遍？"
+                    % _mp[1], parent=self.win):
+                return
+            self._spawn_twopass_pair(argv, _mp)
+            return
         # 运行前体检（2026-10-13）：点名「像选项却混了空白」的参数 —— **只提醒不拦**。
         # 单元格编辑入口已做规范化，这里防的是**其它入口**（还原 / 新增 / 粘贴 / 过滤镜）
         # 再漏进来：这类手误在树里看不出来，但 ffmpeg 的报错指的方向全是错的。
@@ -107272,6 +108294,32 @@ class CommandTreeEditor:
                 parent=self.win):
             return
         self._spawn(argv, s)
+
+    def _spawn_twopass_pair(self, argv, mp):
+        """命令编辑器里的文件级 2-Pass 控制器：复用 app._run_two_pass 跑「第 1 遍 → 校验 → 第 2 遍」。
+
+        单跑第 2 遍必然缺 stats；这里把统计文件前缀钉成命令里已有的那一个，
+        交给唯一控制器 _run_two_pass 执行，保证两遍同源、统一 cwd=%TEMP%、失败即停、末尾清理。
+        """
+        app = self.app
+        enc, prefix = mp
+        out = str(argv[-1]) if argv and not str(argv[-1]).startswith("-") else ""
+        release_grab(self.master)
+
+        class _EditorTwoPassTask:
+            def __init__(self):
+                self.input = ""
+                self.output = out
+                self.settings = {"encoder": enc, "only_audio": False}
+                self.cmd = list(argv)
+                self.stopped_by_user = False
+                self.temp_files = []
+                self._twopass_stats_prefix = prefix
+
+        task = _EditorTwoPassTask()
+        app._append_info_ui("\n========== 命令编辑器运行（文件级 2-Pass 自动衔接）==========")
+        app._append_info_ui(">>> " + format_cmd_for_display(argv))
+        threading.Thread(target=lambda: app._run_two_pass(task, 0), daemon=True).start()
 
     def _spawn(self, argv, cmd_str):
         app = self.app
@@ -107581,6 +108629,40 @@ class CommandTreeEditor:
             self.win.destroy()
 
 
+# ============ 编辑框右键菜单（Tk 8.6 自带无此菜单，class 级补一次） ============
+def _install_entry_context_menu(root):
+    """给所有 Entry/Spinbox/Combobox/Text 补右键菜单（剪切/复制/粘贴/全选）。
+
+    Tk 8.6 把 <Button-3> 映射成 <<ContextMenu>>，但没有任何输入控件类绑定它弹菜单，
+    所以编辑框右键一直没反应（Ctrl+V 本身可用）。绑 class 一次覆盖全部可编辑控件
+    （含可编辑下拉框 TCombobox，如输出目录框），命令全走 Tk 已有的虚拟事件，不自己读剪贴板。
+
+    🔴 菜单**单例复用**（:9298 同款）：每次右键新建 Menu 会不断堆积，失去 grab 后
+    重新 map 就集中到左上角且不会自动消失。这里只建一个，靠 _widget 记住当前编辑框。
+    """
+    _widget = [None]
+    m = tk.Menu(root, tearoff=0)
+
+    def _fire(event):
+        if _widget[0] is not None:
+            _widget[0].event_generate(event)
+
+    for label, event in (("剪切", "<<Cut>>"), ("复制", "<<Copy>>"), ("粘贴", "<<Paste>>")):
+        m.add_command(label=label, command=lambda event=event: _fire(event))
+    m.add_separator()
+    m.add_command(label="全选", command=lambda: _fire("<<SelectAll>>"))
+
+    def _popup(ev):
+        _widget[0] = ev.widget
+        try:
+            m.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            m.grab_release()
+
+    for cls in ("Entry", "TEntry", "Spinbox", "TSpinbox", "TCombobox", "Text"):
+        root.bind_class(cls, "<<ContextMenu>>", _popup, add="+")
+
+
 # ================== 主入口 ==================
 if __name__ == "__main__":
     if sys.platform == "win32":
@@ -107593,6 +108675,7 @@ if __name__ == "__main__":
         root = TkinterDnD.Tk()
     else:
         root = tk.Tk()
+    _install_entry_context_menu(root)   # 编辑框右键菜单（class 级，一次覆盖全部输入控件）
     app = FFmpegBatchGUI(root)
 
     def _on_app_close():
