@@ -6714,6 +6714,13 @@ def _append_audio_speed_reverse(settings, audio_filters):
         audio_filters.append("asetpts=PTS-STARTPTS")
 
 
+def _pip_window_loops(settings, seconds, fps, loop_size):
+    """loop 在变速之前，按需要的源帧数计算重复次数。半速播 2 秒只需 1 秒素材。"""
+    _, speed = _trim_speed_from_settings(settings)
+    frames = max(1, round(seconds * fps * speed))
+    return (frames - 1) // loop_size
+
+
 def _speed_match_factor(cur_eff, old_speed, target_dur, lo=0.25, hi=4.0):
     """按「当前有效时长 + 旧倍率」反推让输出时长等于 target_dur 的新倍率。
 
@@ -16668,7 +16675,11 @@ def build_video_filter_chain(settings: Dict[str, Any], include_subtitle: bool = 
         try:
             factor = float(settings.get("speed_factor", "1.0"))
             if factor > 0 and factor != 1.0:
-                filters.append(f"setpts={1.0/factor}*PTS")
+                # 子视频已移到显示起点。只缩放相对时间，否则 1 秒开始的半速片会推迟到 2 秒。
+                if window_start is not None and window_start > 0:
+                    filters.append(f"setpts=STARTPTS+(PTS-STARTPTS)/{factor}")
+                else:
+                    filters.append(f"setpts={1.0/factor}*PTS")
         except ValueError:
             pass
     
@@ -52983,10 +52994,7 @@ class FFmpegBatchGUI:
         if _has_window and loop_size and _win_end is not None:
             _wfps = self._get_video_framerate(sub_file)
             if _wfps:
-                _win_frames = max(1, int(round((_win_end - _win_start) * _wfps)))
-                _win_loop = -(-_win_frames // int(loop_size)) - 1
-                if _win_loop < 0:
-                    _win_loop = 0
+                _win_loop = _pip_window_loops(sub_settings, _win_end - _win_start, _wfps, loop_size)
 
         # ---- 列表轨迹（waypoints）提前解析（2026-09-02 回归修复）----
         # ⚠️ 必须早于下方 need_alpha 判定：航点带显式旋转（ra/rb）或自旋转段时，
@@ -53359,7 +53367,7 @@ class FFmpegBatchGUI:
             "wp_res": _wp_res, "wp_rot": _wp_rot, "spin_on": _spin_on, "ra": _ra,
             "wp_zoom": _wp_zoom, "has_window": _has_window,
             "need_alpha": need_alpha,
-            "win_start": _win_start, "win_end": _win_end,
+            "win_start": _win_start, "win_end": _win_end, "source_duration": _sub_dur,
             # sendcmd 航点（2026-10-01）：阶段 B（_build_overlay_filter_complex）的非画布
             # normal 分支也要用——必须经 _meta 跨函数传递，局部变量过不去（AST 审计抓过）。
             # ⚠️ wp_sc_iv 同理：blend 区域 sendcmd 要用同一张区间表重写 blend{i} 命令文件
@@ -54606,6 +54614,7 @@ class FFmpegBatchGUI:
                         else:
                             x, y = self._pip_overlay_xy(sub_file, sub_settings,
                                                         _wp_res, _wp_rot, _spin_on, _ra, _wp_zoom)
+                    _eof = "pass"
                     if _chain_enable is not None:
                         # 转场链：整条链只有一次叠加，窗口=链的合成时长（非单段的显示时段）。
                         # 画布统一方案（2026-09-25）：每段内容（含位置/轨迹/旋转）已烙进透明画布
@@ -54615,9 +54624,11 @@ class FFmpegBatchGUI:
                     else:
                         duration = self._get_media_duration(sub_file)
                         enable_expr = self._calc_enable_expr(sub_settings, duration)
+                        if _has_window:
+                            enable_expr, _eof = self._pip_overlay_timing(
+                                sub_settings, _meta["source_duration"], enable_expr)
                     # x/y 用引号包裹：动效表达式含逗号（mod/min/max），不包会被 filtergraph 当滤镜分隔符
-                    # 窗口生效时子链在窗口结束正常 EOF，追加 eof_action=pass 透传主视频，
-                    # 避免默认 eof_action=repeat 把末帧定格在主画面上（与统一尝试版一致）。
+                    # 一般窗口在 EOF 后透出主画面，仅对齐变速的窗口保持到约定的结束点。
                     # sendcmd 模式给 overlay 起完整别名（sendcmd target 按名定向，编排器实测坑）。
                     # ⚠️ sendcmd 必须挂 overlay 的【主输入支链】，挂副输入链会被滤镜调度
                     # 「跑在主流前面」（副流 pts 提前推进）→ 命令提前数帧生效、位置整体错位
@@ -54625,7 +54636,7 @@ class FFmpegBatchGUI:
                     _ov_name = f"overlay@wps{i}" if _wp_sc is not None else "overlay"
                     overlay_filter = f"{_ov_name}=x='{x}':y='{y}':enable='{enable_expr}'"
                     if _has_window or _ci is not None:
-                        overlay_filter += ":eof_action=pass"
+                        overlay_filter += f":eof_action={_eof}"
                     if _wp_sc is not None:
                         filter_parts.append(f"[{current_v}]sendcmd=f='{_wp_sc}'[v_wsm_{i}]")
                         _ov_main = f"v_wsm_{i}"
@@ -55787,6 +55798,19 @@ class FFmpegBatchGUI:
         if _en is not None:
             _gss["show_end"] = _ffsec(_en)
         return self._calc_enable_expr(_gss, duration)
+
+    def _pip_overlay_timing(self, settings, duration, enable):
+        """变速后正好铺满显示时段时，把末帧保留到结束点之前。预览、导出共用。"""
+        start = _opt_float(settings.get("show_start")) or 0.0
+        end = _opt_float(settings.get("show_end"))
+        _, speed = _trim_speed_from_settings(settings)
+        if speed != 1.0 and end and end > start >= 0:
+            length = self._get_effective_duration(settings, duration)
+            # setpts 改变帧的起点，末帧却可能仍只显示原来的一帧时间。
+            # 只补齐单遍时长相符的窗口，手动留空、限速后不够长的片段仍透出主画面。
+            if length and math.isclose(length, end - start, rel_tol=1e-8, abs_tol=1e-8):
+                return f"({enable})*lt(t,{_ffsec(end)})", "repeat"
+        return enable, "pass"
 
     def _calc_enable_expr(self, enc_settings: dict, duration: Optional[float]) -> str:
         """计算 overlay 的 enable 表达式（FFmpeg 单表达式，多条件用 * 做 AND）。
@@ -75095,7 +75119,7 @@ class FFmpegBatchGUI:
           · 先各自按截取算「变速后有效时长」，乘回旧倍率还原「截取后、变速前」源时长，
             new_speed = 源时长 / target_dur（钳到 [lo, hi]，见 `_speed_match_factor`）；
           · 视频写 speed_enabled / speed_factor（setpts + 串行/嵌入音轨 atempo）；
-          · 音频写视频轨与同路径独立音频轨的 audio_speed_enabled / audio_speed_factor
+          · 未分离的原声同步写视频轨与同路径音频轨的 audio_speed_enabled / audio_speed_factor
             （画中画子声读独立音频轨的这两个键）；
           · 「变有界 1 次」：显示窗口统一 [show_start, show_start + target_dur]，
             若开了循环控制则设 loop_mode=once，避免窗口外仍有无限循环语义。
@@ -75128,11 +75152,12 @@ class FFmpegBatchGUI:
             _sfx = _ffsec(_new_sp)
             _es["speed_enabled"] = True
             _es["speed_factor"] = _sfx
-            _es["audio_speed_enabled"] = True
-            _es["audio_speed_factor"] = _sfx
-            # 同路径独立音频轨同步（画中画子声读 audio_speed_*，见 _pip_sub_audio_node）
+            # 已分离的原声有自己的时间线，保留用户单独设好的语速。
             _ap = normalize_path(getattr(_t, "file_path", "") or "")
-            if _ap:
+            if not _es.get("audio_detached"):
+                _es["audio_speed_enabled"] = True
+                _es["audio_speed_factor"] = _sfx
+            if _ap and not _es.get("audio_detached"):
                 for _at in (getattr(self, "merge_tracks", None) or []):
                     if (getattr(_at, "type", None) == "audio"
                             and getattr(_at, "enabled", True)
@@ -80878,15 +80903,13 @@ class FFmpegBatchGUI:
                 _pwin_start, _pwin_end, _phas_win = float(win_override[0]), float(win_override[1]), True
             # 有限循环次数：仅覆盖窗口时长（与正式命令一致）。无界窗口不计算。
             # loop 参数 = 重复次数（总供给 = N+1 遍）→ N = ceil - 1；0 = 不加 loop（防回放泄漏闪首帧）
+            _ft_speed_on = bool(self.preview_filter_speed.get())
             _pwin_loop = 0
             if _phas_win and _loop_size and _pwin_end is not None:
                 _pfps = self._get_video_framerate(_sfile)
                 if _pfps:
-                    _pwin_frames = max(1, int(round((_pwin_end - _pwin_start) * _pfps)))
-                    _pwin_loop = -(-_pwin_frames // int(_loop_size)) - 1
-                    if _pwin_loop < 0:
-                        _pwin_loop = 0
-            _ft_speed_on = bool(self.preview_filter_speed.get())
+                    _pwin_loop = _pip_window_loops(
+                        _s if _ft_speed_on else None, _pwin_end - _pwin_start, _pfps, _loop_size)
             # 画布模式：裁剪/旋转/缩放交给画布段 → 前置链三者全关（缩放挪到画布之后，防缩两次）
             _sb_settings = dict(_s, hw_filter_mode="cpu", precise_trim=True)
             if _sub_cv_on:
@@ -81877,8 +81900,11 @@ class FFmpegBatchGUI:
                     _pv_ovm = cur
                     _pv_ovn = "overlay"
                 if _ov_expr != "1":
+                    _eof = "pass"
+                    if self.preview_filter_speed.get():
+                        _ov_expr, _eof = self._pip_overlay_timing(_s, _s_dur, _ov_expr)
                     fg.raw(f"{_pv_ovm}[subr{_k}]{_pv_ovn}=x='{_x}':y='{_y}':"
-                                 f"enable='{_ov_expr}':eof_action=pass[v_sub{_k}]")
+                                 f"enable='{_ov_expr}':eof_action={_eof}[v_sub{_k}]")
                 else:
                     fg.raw(f"{_pv_ovm}[subr{_k}]{_pv_ovn}=x='{_x}':y='{_y}':enable='1':shortest=1[v_sub{_k}]")
                 cur = f"[v_sub{_k}]"
